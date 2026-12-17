@@ -272,6 +272,15 @@ RestartSec=10min
 
   `resident_block` 按会话的 `chat_type` 请求 `GET /v1/resident`（认不出按群聊），超时 2 秒；连不上、超时、非 2xx、返回异常都返回空串，不抛异常，`MEMORY.md` 底线照常生效。群聊只接受服务端回显 `scope=group` 的响应，并在本地再滤一遍：只留 `group_ok` 且通过安全校验的规则
 
+### 群聊项目记忆边界（Issue #108）
+
+- 项目记忆仅对显式 DM 召回。`/v1/recall`、PPR 及 MCP 读取入口缺失、空值或未知 `scope` 时默认拒绝；客户端和 Hermes 入口遇到群聊、未登记或无法识别的 `chat_type` 时不请求项目记忆。旧客户端不传 `scope` 也不例外。
+- 活体卡的历史 `metadata.visibility=group_ok` 标签不再授权群聊召回；不返回定案、facts、aliases、实体名或图节点。群聊仅保留通过既有安全校验的通用 `resident_rules`；未来项目介绍需另设显式审核的安全摘要，不复用项目卡自由文本或仅凭可见性标签放行。
+- 部署时在现用 Hermes 插件根目录应用 `deploy/hermes_plugin_issue108.patch`，并在当前会话结束后重启 Cortex 与 Hermes。仅改仓库源码不能证明运行进程已加载修复。部署前 `patch --dry-run --batch --fuzz=0 -p1 -i /data/baize-cortex/deploy/hermes_plugin_issue108.patch -d /data/home/.hermes` 可检查补丁适用性；已应用时不要重复应用。
+- 本机只读服务探针：`.venv/bin/python3 deploy/probe_issue108_runtime.py --service-pid <Cortex_PID> --db /data/baize-cortex/baize.db --adapter-source /data/home/.hermes/plugins/cortex/__init__.py`。它只验证服务端和适配器源码，始终将 Hermes 进程内验证标为 `UNVERIFIED`，不能单凭退出码作最终验收。
+- 获得进程诊断授权后，用与现用 Hermes 相同版本的 CPython 3.14 执行 `python3.14 -c 'import sys; sys.remote_exec(<Hermes_PID>, "/data/baize-cortex/deploy/probe_issue108_hermes_inprocess.py")'`。脚本只调用进程中已加载的方法，以隔离实例及内存 transport 验证最终渲染，不导入或替换插件、不修改真实会话、不访问模型或生产数据库。诊断异步执行，应核对结果文件的 PID、时间及所有检查项，不能以派发成功代替通过。
+- 部署记录、原始结果及两类探针的验证边界见 `docs/test-results/issue108/README.md`。
+
 ### 常驻层（Issue #105）
 
 常驻层放每个会话都要遵守的少量硬规则，开场由插件原样注入，不靠关键词召回，也不占 `MEMORY.md` 的字数上限。
@@ -428,11 +437,11 @@ baize-cortex/
 - [x] **Phase A: 记忆外溢通道与可靠投递** —— Schema 增量迁移、`POST /v1/cortex/add` 幂等写入、Outbox 投递、memory 镜像钩子与错误签名熔断
 - [x] **Issue #44: 相态判研去关键词化** —— candidate 候选流（高 noul 事实/疑似计划经 System 2 核实后固化,严禁改写定案）、judge_status 批量判研状态机（会话切片/ID 校验/重试上限/failed 终态,`CORTEX_BATCH_JUDGE` 默认 off）、门神 401 鉴权熔断、配置改动事后沉淀通道与召回门槛红线纠偏
 - [x] **Issue #56: 批量判研二审排险** —— PR 1（切批空批防护、步骤异常隔离）、PR 2（candidate 事实/定案分流）、PR 3（插件 candidate 透传与标准词表绑定、薄壳委托）全量闭环
-- [x] **Issue #72: 群聊记忆闸** —— 只认 Hermes 传入的 `chat_type`（`dm` 之外一律按群聊）、活体卡 `metadata.visibility=group_ok` 才可在群里出现（缺省私人）、`/v1/recall` 新增 `scope` 与回显、群聊不出卡片 facts/草稿/最近对话、`POST /v1/admin/living-state/visibility` 管理入口；部署顺序为先服务端后插件
+- [x] **Issue #72: 群聊记忆闸** —— 只认 Hermes 传入的 `chat_type`、引入 `scope` 与回显及历史可见性管理入口；原有 `group_ok` 项目卡例外已由 #108 撤销，群聊不再召回项目卡
 - [x] **Issue #75: 白天判定器默认只记日志** —— 服务端 `CORTEX_DAY_JUDGE`（只有 `apply` 才让白天 approval / rejection 写进正式记忆，默认 `log_only` 降为普通行并把原判定记入 `reason`）、`/health` 回显 `day_judge`、夜间整理跳过已过期的定案/推翻行、`POST /v1/admin/expire-scratchpad` 草稿行软清理（默认 `dry_run`）
 - [x] **Issue #78: 墓碑、卡片历史与回滚** —— 定案被新定案替换时自动给旧定案留墓碑；新表 `living_state_history` 在每次卡片内容变化前存旧快照；`POST /v1/admin/living-state/rollback`（默认 `dry_run`、保留当前可见性、可再回滚回去）；`POST /v1/sleep/consolidate` 的 `dry_run` 改为真预览（不写库、不写冷归档）
 - [x] **Issue #83: seed 端点默认拒绝与整理入口统一 System 2** —— `POST /v1/admin/seed` 默认 403（`CORTEX_ALLOW_ADMIN_SEED` 为 `1` / `true` / `on` 才放行，仍先过鉴权）；HTTP 服务、命令行整理入口、MCP 整理工具共用 `llm_client_from_env()` 读取 System 2 配置
-- [x] **Issue #84: 方案节点追溯与兜底续走** —— 问题里带已作废方案原话时，顺着 `decided_as` 边（含已失效）追溯到现役卡并返回现行方案；追溯不到继续走后面的兜底层；群聊视图沿用 #72 的闸
+- [x] **Issue #84: 方案节点追溯与兜底续走** —— 问题里带已作废方案原话时，顺着 `decided_as` 边（含已失效）追溯到现役卡并返回现行方案；追溯不到继续走后面的兜底层；#108 起仅显式 DM 可进入该路径
 - [x] **Issue #87: 整理调模型挪出全局锁** —— 整理改为三段（锁内快照、锁外调模型、锁内复查回写），卡片或来源行被改过则整组跳过；整理专用非阻塞互斥，重复触发返回 `busy`；`dry_run` 同样走三段式
 - [x] **Issue #105 PR1: 常驻层** —— 新表 `resident_rules` 与历史表、`/v1/resident*` 读写接口（写接口带 `dry_run`）、`group_ok` 写入校验（拦 IP / 路径 / 主机端口 / URL / 凭据，`USER.md` 来源不得标 `group_ok`）、私聊 1500 / 群聊 600 字符预算与 report、插件 `resident_block`（`system_prompt_block` 委托）、人审清单导入脚本；`MEMORY.md` / `USER.md` 自动外迁留给 PR2
 - [x] **README 快速开始** —— 安装、环境变量、启动、定时任务、插件部署与升级说明

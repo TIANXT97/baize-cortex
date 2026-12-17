@@ -1,0 +1,19 @@
+2026-12-17T23:30:37+08:00
+MainPID=634656
+ExecMainStartTimestamp=Thu 2026-12-17 23:10:12 CST
+ActiveState=active
+SubState=running
+
+MainPID=634822
+ExecMainStartTimestamp=Thu 2026-12-17 23:11:05 CST
+ActiveState=active
+SubState=running
+service_policy_loaded: PASS
+group_boundary_pass: PASS
+missing_scope_boundary_pass: PASS
+null_scope_boundary_pass: PASS
+unknown_scope_boundary_pass: PASS
+ppr_missing_scope_boundary_pass: PASS
+adapter_source_has_explicit_dm_gate: PASS
+running_hermes_process_loaded_policy: UNVERIFIED (requires approved deployment and in-process final injection probe)
+production data/config/adapter writes: NONE; service restarts: NONE; raw responses retained: NONE
