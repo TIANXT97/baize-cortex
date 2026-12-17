@@ -23,7 +23,7 @@ def test_level1_living_state_direct_hit():
             seed_initial_assets(conn)
             router = CognitiveRecallRouter(conn)
             started = time.perf_counter()
-            out = router.recall("帮我看看模具知识库现在定的是什么")
+            out = router.recall("帮我看看模具知识库现在定的是什么", scope="dm")
             elapsed_ms = (time.perf_counter() - started) * 1000
 
             assert out["strategy"] == "LIVING_STATE_DIRECT"
@@ -40,7 +40,7 @@ def test_level2_ppr_spreading_converges_to_active_decision():
         conn = init_db(os.path.join(d, "r2.db"))
         try:
             seed_initial_assets(conn)
-            out = CognitiveRecallRouter(conn).recall(FUZZY_QUERY)
+            out = CognitiveRecallRouter(conn).recall(FUZZY_QUERY, scope="dm")
 
             assert out["strategy"] == "PPR_SPREADING"
             assert "topic:aliyun" in out["seed_nodes"]
@@ -58,7 +58,7 @@ def test_recall_no_match_returns_empty_strategy():
         conn = init_db(os.path.join(d, "r3.db"))
         try:
             seed_initial_assets(conn)
-            out = CognitiveRecallRouter(conn).recall("今天天气不错")
+            out = CognitiveRecallRouter(conn).recall("今天天气不错", scope="dm")
             assert out["strategy"] == "NO_MATCH"
             assert out["state"] is None
         finally:
@@ -78,10 +78,10 @@ def _run_recall_endpoint_end_to_end():
         with TestClient(app) as client:
             assert client.post("/v1/admin/seed").json() == {"status": "seeded"}
 
-            direct = client.post("/v1/recall", json={"query": "模具知识库"}).json()
+            direct = client.post("/v1/recall", json={"query": "模具知识库", "scope": "dm"}).json()
             assert direct["strategy"] == "LIVING_STATE_DIRECT"
 
-            fuzzy = client.post("/v1/recall", json={"query": FUZZY_QUERY, "top_k": 3}).json()
+            fuzzy = client.post("/v1/recall", json={"query": FUZZY_QUERY, "top_k": 3, "scope": "dm"}).json()
             assert fuzzy["strategy"] == "PPR_SPREADING"
             assert fuzzy["resolved_state"]["entity_id"] == PROJ_ID
             assert len(fuzzy["ranking"]) <= 3
@@ -98,10 +98,10 @@ def test_mcp_baize_recall_round_trip():
 
         requests = [
             {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
-                "name": "baize_recall", "arguments": {"query": "模具知识库"},
+                "name": "baize_recall", "arguments": {"query": "模具知识库", "scope": "dm"},
             }},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-                "name": "baize_recall", "arguments": {"query": FUZZY_QUERY},
+                "name": "baize_recall", "arguments": {"query": FUZZY_QUERY, "scope": "dm"},
             }},
         ]
         stdin = io.StringIO("\n".join(json.dumps(r, ensure_ascii=False) for r in requests) + "\n")

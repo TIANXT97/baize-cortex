@@ -13,7 +13,7 @@ from baize.client.recall import extract_memories
 from baize.core.normalization import idempotency_key, normalize_content
 from baize.core.scratchpad import CANDIDATE_DECISION, CANDIDATE_FACT, CANDIDATE_HINT
 from baize.core.resident import SCOPE_GROUP_OK, TITLE as RESIDENT_TITLE, find_group_unsafe
-from baize.core.visibility import SCOPE_DM, SCOPE_GROUP, group_view, is_group_visible, scope_from_chat_type
+from baize.core.visibility import SCOPE_DM, SCOPE_GROUP, scope_from_chat_type
 from baize.intelligence.batch_judge import APPROVAL_CONFIDENCE_GATE, CANDIDATE_NOUL_GATE
 from baize.intelligence.phase_detector import (
     _APPROVAL_KEYWORDS, _REJECTION_KEYWORDS, PhaseDetector,
@@ -194,21 +194,6 @@ class SessionScopes:
         return scope_from_chat_type(self.chat_type(session_id))
 
 
-def _group_body(body: Dict[str, Any]) -> Tuple[Dict[str, Any], List[str]]:
-    """群聊响应的客户端二次过滤:只留非草稿且显式 group_ok 的卡,去掉 facts,其余字段一律丢弃。"""
-    kept: List[Dict[str, Any]] = []
-    dropped: List[str] = []
-    entries = body.get("living_states")
-    for entry in entries if isinstance(entries, list) else []:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("provisional") or not is_group_visible(entry):
-            dropped.append(str(entry.get("entity_id")))
-            continue
-        kept.append(group_view(entry))
-    return {"scope": SCOPE_GROUP, "strategy": body.get("strategy"), "living_states": kept}, dropped
-
-
 class CortexClient:
     def __init__(
         self,
@@ -227,7 +212,7 @@ class CortexClient:
         self._recall_url = base_url.rstrip("/") + "/v1/recall"
         self._resident_url = base_url.rstrip("/") + "/v1/resident"
         self._get_transport = get_transport or urllib_get
-        self._resident_cache: Dict[str, str] = {}
+        self._resident_cache: Dict[Tuple[str, str], str] = {}
         self._failed_seen: Dict[Tuple[str, str], bool] = {}
         self._log_url = base_url.rstrip("/") + "/v1/scratchpad/log"
         self._detector = phase_detector or PhaseDetector.from_env()
@@ -276,33 +261,20 @@ class CortexClient:
     def recall_scoped(
         self, query: str, top_k: int = 5, *, session_id: str = "", timeout: Optional[float] = None
     ) -> Optional[Dict[str, Any]]:
-        """带会话范围的召回:群聊只拿服务端回显 scope=group 的响应并再过滤一遍;拿不到回显一律不注入。"""
+        """只有显式 DM 发起项目记忆召回,其余会话不请求也不返回项目记忆。"""
         sid = session_id or self._session_id
         chat_type = self._scopes.chat_type(sid)
         scope = scope_from_chat_type(chat_type)
+        if scope != SCOPE_DM:
+            log.info("memory gate scope=group: 项目记忆召回已关闭")
+            return None
         status, body, _ = self._transport(
             self._recall_url, {"query": query.strip(), "top_k": top_k, "scope": scope},
             self._headers(), timeout if timeout is not None else self._timeout,
         )
         if not 200 <= status < 300 or not isinstance(body, dict):
             return None
-        if scope != SCOPE_GROUP:
-            return body
-        if body.get("scope") != SCOPE_GROUP:
-            log.warning(
-                "memory gate CLOSED: session=%s chat_type=%r scope=group 但服务端未回显 scope(旧版本?),本轮不注入",
-                sid, chat_type,
-            )
-            return None
-        filtered, dropped = _group_body(body)
-        withheld = sorted(set(body.get("withheld_entity_ids") or []) | set(dropped))
-        level = logging.WARNING if withheld or chat_type not in ("group", "forum") else logging.INFO
-        log.log(
-            level,
-            "memory gate scope=group: session=%s chat_type=%r 放行 %d 张群可见卡,拦截 %d 个条目 entity_ids=%s",
-            sid, chat_type, len(filtered["living_states"]), len(withheld), withheld,
-        )
-        return filtered
+        return body
 
     def resident_block(self, session_id: str = "", timeout: float = RESIDENT_TIMEOUT) -> str:
         """常驻层注入文本(Hermes system_prompt_block 用):每个会话只取一次,结果冻结在缓存里。
@@ -311,10 +283,11 @@ class CortexClient:
         的响应,并在本地再过滤一遍:只留 group_ok 且通过安全校验的规则。连不上、超时、非 2xx、返回异常一律返回空串,不抛异常。
         """
         sid = session_id or self._session_id
-        if sid in self._resident_cache:
-            return self._resident_cache[sid]
         try:
             scope = scope_from_chat_type(self._scopes.chat_type(sid))
+            cache_key = (sid, scope)
+            if cache_key in self._resident_cache:
+                return self._resident_cache[cache_key]
             status, body, _ = self._get_transport(
                 f"{self._resident_url}?scope={scope}", self._headers(), timeout
             )
@@ -322,6 +295,7 @@ class CortexClient:
                 return ""
             title = body.get("title") if isinstance(body.get("title"), str) and body.get("title") else RESIDENT_TITLE
             if scope == SCOPE_GROUP:
+                title = RESIDENT_TITLE
                 if body.get("scope") != SCOPE_GROUP:
                     log.warning("resident gate CLOSED: session=%s scope=group 但服务端未回显 scope,不注入", sid)
                     return ""
@@ -343,7 +317,7 @@ class CortexClient:
             block = f"{title}\n{text}" if text.strip() else ""
             while len(self._resident_cache) >= _MAX_RESIDENT_CACHE:
                 self._resident_cache.pop(next(iter(self._resident_cache)))
-            self._resident_cache[sid] = block
+            self._resident_cache[cache_key] = block
             return block
         except Exception as exc:
             log.warning("resident_block 失败,本会话不注入常驻规则: %s", exc)

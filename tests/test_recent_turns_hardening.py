@@ -29,7 +29,7 @@ def _turn(tc, text, headers=None):
 
 
 def _recall(tc, query, headers=None):
-    resp = tc.post("/v1/recall", json={"query": query}, headers=headers or {})
+    resp = tc.post("/v1/recall", json={"query": query, "scope": "dm"}, headers=headers or {})
     assert resp.status_code == 200, resp.text
     return resp.json()
 

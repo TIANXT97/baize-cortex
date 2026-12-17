@@ -114,7 +114,7 @@ def _consolidate(tc, **body):
 
 def _timed_recall(tc, query=CARD_NAME):
     started = time.monotonic()
-    resp = tc.post("/v1/recall", json={"query": query})
+    resp = tc.post("/v1/recall", json={"query": query, "scope": "dm"})
     return time.monotonic() - started, resp.json()
 
 

@@ -221,7 +221,7 @@ def test_recall_hit_counter_is_not_a_content_change():
         with TestClient(_app(d)) as tc:
             _card(tc)
             for _ in range(3):
-                assert tc.post("/v1/recall", json={"query": "缓存层"}).json()["strategy"] == "LIVING_STATE_DIRECT"
+                assert tc.post("/v1/recall", json={"query": "缓存层", "scope": "dm"}).json()["strategy"] == "LIVING_STATE_DIRECT"
             assert _history(tc) == []
 
 

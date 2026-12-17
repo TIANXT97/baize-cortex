@@ -13,6 +13,7 @@ from baize.core.consolidator import DreamConsolidator
 from baize.core.living_state import LivingStateManager
 from baize.core.scratchpad import ScratchpadManager
 from baize.core.temporal_graph import BiTemporalGraphManager
+from baize.core.visibility import SCOPE_DM, normalize_scope
 from baize.intelligence.phase_detector import llm_client_from_env
 from baize.intelligence.ppr_engine import PPREngine
 from baize.intelligence.recall_router import CognitiveRecallRouter
@@ -34,12 +35,16 @@ class BaizeTools:
         self.router = CognitiveRecallRouter(conn, self.ppr)
 
     def recall(self, args: Dict[str, Any]):
-        return self.router.recall(args["query"], args.get("top_k", 5))
+        return self.router.recall(args["query"], args.get("top_k", 5), scope=args.get("scope"))
 
     def get_living_state(self, args: Dict[str, Any]):
+        if normalize_scope(args.get("scope")) != SCOPE_DM:
+            return None
         return self.living.get_state(args["entity_id"])
 
     def list_active_states(self, args: Dict[str, Any]):
+        if normalize_scope(args.get("scope")) != SCOPE_DM:
+            return []
         return self.living.list_active_states()
 
     def update_decision(self, args: Dict[str, Any]):
@@ -59,6 +64,8 @@ class BaizeTools:
         return {"id": log_id}
 
     def recall_ppr(self, args: Dict[str, Any]):
+        if normalize_scope(args.get("scope")) != SCOPE_DM:
+            return []
         energy = self.ppr.run_ppr(self.graph.get_active_subgraph(), args["seed_nodes"])
         return [{"node_id": node, "energy": score} for node, score in energy.items()]
 
@@ -78,12 +85,12 @@ _STR = {"type": "string"}
 TOOLS: Dict[str, Dict[str, Any]] = {
     "baize_get_living_state": {
         "description": "获取指定实体的现役活体状态卡(含墓碑)",
-        "inputSchema": _schema({"entity_id": _STR}, ["entity_id"]),
+        "inputSchema": _schema({"entity_id": _STR, "scope": _STR}, ["entity_id"]),
         "handler": BaizeTools.get_living_state,
     },
     "baize_list_active_states": {
         "description": "列出所有 ACTIVE 状态的活体状态卡",
-        "inputSchema": _schema({}, []),
+        "inputSchema": _schema({"scope": _STR}, []),
         "handler": BaizeTools.list_active_states,
     },
     "baize_update_decision": {
@@ -111,7 +118,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "baize_recall_ppr": {
         "description": "在现役有效子图上执行吸引子能量游走,返回排序结果",
         "inputSchema": _schema(
-            {"seed_nodes": {"type": "object", "additionalProperties": {"type": "number"}}},
+            {"seed_nodes": {"type": "object", "additionalProperties": {"type": "number"}}, "scope": _STR},
             ["seed_nodes"],
         ),
         "handler": BaizeTools.recall_ppr,
@@ -127,7 +134,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
     "baize_recall": {
         "description": "统一认知召回:活体卡直达或 PPR 能量游走收敛至现役定案",
         "inputSchema": _schema(
-            {"query": _STR, "top_k": {"type": "integer"}},
+            {"query": _STR, "top_k": {"type": "integer"}, "scope": _STR},
             ["query"],
         ),
         "handler": BaizeTools.recall,

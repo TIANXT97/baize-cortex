@@ -342,7 +342,7 @@ def test_candidate_recall_channel_is_lowest_authority_fallback():
             cand = sp.append_log("s", "user", "我的服务器IP是192.0.2.10,5台4C8G")
             sp.mark_judged(cand, "candidate", 0.98, "batch_judge")
             router = CognitiveRecallRouter(conn)
-            out = router.recall("服务器IP")
+            out = router.recall("服务器IP", scope="dm")
             assert out["strategy"] == "CANDIDATE_UNVERIFIED", out
             assert out["confidence"] == 0.45 and out["unverified"] is True
             assert out["provisional"] is True and out["authoritative"] is False
@@ -350,7 +350,7 @@ def test_candidate_recall_channel_is_lowest_authority_fallback():
 
             # explicit 优先于 candidate
             sp.add_explicit("s", "服务器IP是127.0.0.1", "fact", "r", "k-e", None)
-            out2 = router.recall("服务器IP")
+            out2 = router.recall("服务器IP", scope="dm")
             assert out2["strategy"] == "SCRATCHPAD_EXPLICIT_FALLBACK", out2
 
             # 客户端注入标注「未核实」

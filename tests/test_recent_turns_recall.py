@@ -28,7 +28,7 @@ def _turn(tc, role, text, **extra):
 
 
 def _recall(tc, query, **extra):
-    resp = tc.post("/v1/recall", json={"query": query, **extra})
+    resp = tc.post("/v1/recall", json={"query": query, "scope": "dm", **extra})
     assert resp.status_code == 200, resp.text
     return resp.json()
 

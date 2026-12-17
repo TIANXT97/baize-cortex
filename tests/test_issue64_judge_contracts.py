@@ -85,7 +85,7 @@ def test_full_candidate_response_preserves_unverified_label():
         ScratchpadManager(conn).append_log(
             "s", "user", "服务器IP是192.0.2.1", "candidate", 0.95, category="fact"
         )
-        response = CognitiveRecallRouter(conn).recall("服务器IP")
+        response = CognitiveRecallRouter(conn).recall("服务器IP", scope="dm")
         assert response["strategy"] == "CANDIDATE_UNVERIFIED"
         items = extract_memories(response)
         assert len(items) == 1

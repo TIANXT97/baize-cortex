@@ -54,7 +54,7 @@ def test_unlabeled_big_card_is_not_admitted_by_generic_fragments():
         try:
             living.update_decision("proj:misc_notes", "proj:misc_notes", "", metadata=_facts(BIG_FACTS))
             for query in GENERIC_QUERIES:
-                out = router.recall(query)
+                out = router.recall(query, scope="dm")
                 assert out["strategy"] == "NO_MATCH" and _ids(out) == [], (query, out["strategy"])
         finally:
             conn.close()
@@ -65,7 +65,7 @@ def test_unlabeled_big_card_still_answers_when_one_fact_matches_distinctively():
         conn, router, living = _env(d)
         try:
             living.update_decision("proj:misc_notes", "proj:misc_notes", "", metadata=_facts(BIG_FACTS))
-            out = router.recall(SPECIFIC_QUERY)
+            out = router.recall(SPECIFIC_QUERY, scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH", out["strategy"]
             assert _ids(out) == ["proj:misc_notes"]
         finally:
@@ -79,11 +79,11 @@ def test_named_card_hits_on_name_alias_and_decision_are_unchanged():
             living.update_decision(
                 "proj:gateway", "示例网关", "超时时间统一设置为三十秒", metadata={"aliases": ["入口代理"], **_facts(BIG_FACTS)},
             )
-            by_name = router.recall("示例网关现在是什么状态")
+            by_name = router.recall("示例网关现在是什么状态", scope="dm")
             assert by_name["strategy"] == "LIVING_STATE_DIRECT" and _ids(by_name) == ["proj:gateway"]
-            by_alias = router.recall("入口代理的情况")
+            by_alias = router.recall("入口代理的情况", scope="dm")
             assert by_alias["strategy"] == "LIVING_STATE_DIRECT" and _ids(by_alias) == ["proj:gateway"]
-            by_decision = router.recall("超时时间统一")
+            by_decision = router.recall("超时时间统一", scope="dm")
             assert by_decision["strategy"] == "DECISION_TEXT_MATCH" and _ids(by_decision) == ["proj:gateway"]
         finally:
             conn.close()
@@ -95,7 +95,7 @@ def test_named_big_card_is_not_admitted_by_generic_fragments_either():
         try:
             living.update_decision("proj:notes", "杂项备忘", "", metadata=_facts(BIG_FACTS))
             for query in GENERIC_QUERIES:
-                assert router.recall(query)["strategy"] == "NO_MATCH", query
+                assert router.recall(query, scope="dm")["strategy"] == "NO_MATCH", query
         finally:
             conn.close()
 
@@ -108,8 +108,8 @@ def test_facts_evidence_must_come_from_a_single_fact():
             living.update_decision(
                 "proj:split", "拆分样本", "", metadata=_facts(["曙光计划的负责人是维护者", "星河任务的排期已经确认"]),
             )
-            assert router.recall("曙光星河")["strategy"] == "NO_MATCH"
-            same_fact = router.recall("曙光计划")
+            assert router.recall("曙光星河", scope="dm")["strategy"] == "NO_MATCH"
+            same_fact = router.recall("曙光计划", scope="dm")
             assert same_fact["strategy"] == "DECISION_TEXT_MATCH" and _ids(same_fact) == ["proj:split"]
         finally:
             conn.close()
@@ -121,9 +121,9 @@ def test_overlapping_grams_count_as_one_piece_of_evidence():
         try:
             living.update_decision("proj:notes", "杂项备忘", "", metadata=_facts(BIG_FACTS))
             # 「需要重启」产生的「要重」「重启」共用一个字,只算一份证据,不够放行
-            assert router.recall("现在的情况需要重启一下看看")["strategy"] == "NO_MATCH"
+            assert router.recall("现在的情况需要重启一下看看", scope="dm")["strategy"] == "NO_MATCH"
             # 两处互不重叠的实义片段(「重启」「服务」)才够放行
-            out = router.recall("重启服务")
+            out = router.recall("重启服务", scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH" and _ids(out) == ["proj:notes"]
         finally:
             conn.close()
@@ -135,8 +135,8 @@ def test_terms_common_inside_the_cards_own_facts_do_not_count():
         try:
             facts = [f"通用标记 条目{n}的普通说明" for n in "甲乙丙丁戊己"] + ["通用标记 独特名词甲乙需要单独核对"]
             living.update_decision("proj:common", "共性样本", "", metadata=_facts(facts))
-            assert router.recall("通用标记")["strategy"] == "NO_MATCH"
-            out = router.recall("独特名词甲乙")
+            assert router.recall("通用标记", scope="dm")["strategy"] == "NO_MATCH"
+            out = router.recall("独特名词甲乙", scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH" and _ids(out) == ["proj:common"]
         finally:
             conn.close()
@@ -148,7 +148,7 @@ def test_facts_give_a_capped_bonus_so_volume_cannot_win_ranking():
         try:
             living.update_decision("proj:big", "大样本", "", metadata=_facts(BIG_FACTS))
             living.update_decision("proj:small", "小样本", "网关超时时间统一设置为三十秒")
-            out = router.recall(SPECIFIC_QUERY)
+            out = router.recall(SPECIFIC_QUERY, scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH"
             scores = {s["entity_id"]: s["score"] for s in out["living_states"]}
             assert scores["proj:small"] > scores["proj:big"], scores
@@ -167,17 +167,14 @@ def test_group_view_is_not_wider():
             for query in GENERIC_QUERIES + [SPECIFIC_QUERY]:
                 group = router.recall(query, scope="group")
                 assert group["scope"] == "group"
-                assert set(_ids(group)) <= {"proj:open"}, (query, _ids(group))
+                assert _ids(group) == [], (query, _ids(group))
                 assert "proj:misc_notes" not in str(group.get("living_states")), query
                 assert not group.get("provisional_facts") and not group.get("facts")
                 for card in group["living_states"]:
                     assert "facts" not in card["metadata"], "群聊视图仍不带 facts"
-            # 私人卡只在真正够格命中时才进「被拦下」的记录,泛词闲聊不再误报
-            assert router.recall(GENERIC_QUERIES[0], scope="group")["withheld_entity_ids"] == []
-            assert router.recall(SPECIFIC_QUERY, scope="group")["withheld_entity_ids"] == ["proj:misc_notes"]
-            # 群可见卡靠现行决策的命中照常
+            assert "withheld_entity_ids" not in router.recall(SPECIFIC_QUERY, scope="group")
             hit = router.recall("公开说明统一", scope="group")
-            assert hit["strategy"] == "DECISION_TEXT_MATCH" and _ids(hit) == ["proj:open"]
+            assert hit["strategy"] == "NO_MATCH" and _ids(hit) == []
         finally:
             conn.close()
 

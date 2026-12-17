@@ -53,7 +53,7 @@ def _row(conn, row_id):
 
 
 def _recall(tc, query):
-    resp = tc.post("/v1/recall", json={"query": query})
+    resp = tc.post("/v1/recall", json={"query": query, "scope": "dm"})
     assert resp.status_code == 200, resp.text
     return resp.json()
 

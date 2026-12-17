@@ -1,0 +1,9 @@
+service_policy_loaded: FAIL
+group_boundary_pass: FAIL
+missing_scope_boundary_pass: FAIL
+null_scope_boundary_pass: FAIL
+unknown_scope_boundary_pass: FAIL
+ppr_missing_scope_boundary_pass: FAIL
+adapter_source_has_explicit_dm_gate: FAIL
+running_hermes_process_loaded_policy: UNVERIFIED (requires approved deployment and in-process final injection probe)
+production data/config/adapter writes: NONE; service restarts: NONE; raw responses retained: NONE

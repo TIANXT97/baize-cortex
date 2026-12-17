@@ -306,7 +306,10 @@ class ResidentManager:
             rules = self.list()
             budget, cap = dm_budget(), group_budget()
         else:
-            rules = self.list(scope=SCOPE_GROUP_OK)
+            rules = [
+                rule for rule in self.list(scope=SCOPE_GROUP_OK)
+                if not validate_rule(rule["text"], rule["scope"], rule["priority"], rule.get("moved_from"))
+            ]
             budget, cap = group_budget(), None
         injected, omitted = select_for_budget(rules, max(budget - title_cost, 0), cap)
         text = render_rules(injected)

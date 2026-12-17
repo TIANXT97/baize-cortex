@@ -108,7 +108,7 @@ def test_sedimented_config_is_recallable_without_manual_add():
         with TestClient(app) as tc:
             cc = _client(d, _transport(tc))
             cc.record_config_change("shell", "压缩阈值", "50%", "30%", stamp="2026-10-24 08:00:00")
-            out = app.state.router.recall("压缩阈值")
+            out = app.state.router.recall("压缩阈值", scope="dm")
             assert out["strategy"] == "SCRATCHPAD_EXPLICIT_FALLBACK", out
             assert out["provisional"] is True and out["source_log_ids"]
             assert any("30%" in f["text"] for f in out["facts"])

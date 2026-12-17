@@ -25,7 +25,7 @@ def _add_http(tc, text, **extra):
 
 
 def _recall(tc, query, **extra):
-    return tc.post("/v1/recall", json={"query": query, **extra}).json()
+    return tc.post("/v1/recall", json={"query": query, "scope": "dm", **extra}).json()
 
 
 def _add(sp, text):
@@ -88,7 +88,7 @@ def test_fallback_is_strictly_read_only():
             before_changes = conn.total_changes
             before_rows = conn.execute("SELECT * FROM scratchpad_log").fetchall()
             before_counts = [conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in tables]
-            out = router.recall("北斗七号")
+            out = router.recall("北斗七号", scope="dm")
             assert out["strategy"] == FALLBACK
             assert conn.total_changes == before_changes
             assert not conn.in_transaction
@@ -108,15 +108,15 @@ def test_reproduces_field_queries_and_removes_no_match():
             living.update_decision("proj:e2e_probe", "探针项目", "对照组 定案")
             ids = [_add(sp, f"白泽验收 小明-美西01 E2E 事实{i}") for i in range(6)]
 
-            control = router.recall("e2e_probe 对照组 定案")
+            control = router.recall("e2e_probe 对照组 定案", scope="dm")
             assert control["strategy"] == "DECISION_TEXT_MATCH"
 
             for query in ("白泽验收 小明-美西01 验证", "E2E"):
-                out = router.recall(query)
+                out = router.recall(query, scope="dm")
                 assert out["strategy"] == FALLBACK, (query, out)
                 assert out["source_log_ids"] == ids[::-1][:5], (query, out)
 
-            assert router.recall("E2E", top_k=3)["source_log_ids"] == ids[::-1][:3]
+            assert router.recall("E2E", top_k=3, scope="dm")["source_log_ids"] == ids[::-1][:3]
         finally:
             conn.close()
 
@@ -131,7 +131,7 @@ def test_like_wildcards_are_escaped():
             sp = ScratchpadManager(conn)
             wanted = _add(sp, "alpha_beta 配置")
             _add(sp, "alphaXbeta 配置")
-            out = CognitiveRecallRouter(conn).recall("alpha_beta")
+            out = CognitiveRecallRouter(conn).recall("alpha_beta", scope="dm")
             assert out["strategy"] == FALLBACK
             assert out["source_log_ids"] == [wanted]
         finally:
