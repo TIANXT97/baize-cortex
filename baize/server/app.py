@@ -98,6 +98,7 @@ class DecisionIn(BaseModel):
 
 class PPRIn(BaseModel):
     seed_nodes: Dict[str, float]
+    scope: Optional[str] = None
 
 
 class GraphNodeIn(BaseModel):
@@ -243,6 +244,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
             app.state.conn.execute("SELECT 1").fetchone()
         return {
             "status": "ok",
+            "recall_policy": "explicit-dm-only-v1",
             "version": VERSION,
             "day_judge": day_judge_mode(),
             "modules": {
@@ -528,6 +530,8 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
     @app.post("/v1/recall/ppr")
     def recall_ppr(body: PPRIn, request: Request):
         authenticate(request)
+        if normalize_scope(body.scope) != SCOPE_DM:
+            return {"scope": "group", "ranking": []}
         with lock:
             edges = app.state.graph.get_active_subgraph()
         energy = ppr.run_ppr(edges, body.seed_nodes)

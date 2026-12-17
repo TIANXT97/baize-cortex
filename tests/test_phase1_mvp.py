@@ -127,7 +127,7 @@ def test_api_end_to_end():
             assert got["current_decision"] == "飞桨切片"
             assert client.get("/v1/living-state/proj:none").status_code == 404
 
-            r = client.post("/v1/recall/ppr", json={"seed_nodes": {"topic:aliyun": 1.0}})
+            r = client.post("/v1/recall/ppr", json={"seed_nodes": {"topic:aliyun": 1.0}, "scope": "dm"})
             assert r.status_code == 200
             assert "ranking" in r.json()
 

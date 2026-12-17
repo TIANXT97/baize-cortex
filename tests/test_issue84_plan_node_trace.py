@@ -50,7 +50,7 @@ def _fact(tc, text):
 
 
 def _recall(tc, query, **extra):
-    resp = tc.post("/v1/recall", json={"query": query, **extra})
+    resp = tc.post("/v1/recall", json={"query": query, "scope": "dm", **extra})
     assert resp.status_code == 200, resp.text
     return resp.json()
 
@@ -137,19 +137,18 @@ def test_group_scope_never_returns_private_cards_via_plan_nodes():
             _fact(tc, "私有备注 只在私聊可见")
             group = _recall(tc, QUERY_OLD, scope="group")
             assert group["scope"] == "group" and group["living_states"] == [], group
-            assert ENTITY in group["withheld_entity_ids"], "只记 id,不返回内容"
+            assert ENTITY not in str(group), "实体 ID 也不返回"
             assert OLD_PLAN not in str(group) and NEW_PLAN not in str(group) and "保险库" not in str(group)
             for leaked in ("provisional_facts", "facts", "source_log_ids", "resolved_state", "state"):
                 assert not group.get(leaked), leaked
 
-            # 标成群可见后,可以顺着方案节点命中,但仍不带 facts 与草稿
             assert tc.post("/v1/admin/living-state/visibility", json={
                 "entity_id": ENTITY, "visibility": "group_ok", "dry_run": False}).status_code == 200
             visible = _recall(tc, QUERY_OLD, scope="group")
-            assert [s["entity_id"] for s in visible["living_states"]] == [ENTITY]
-            assert visible["living_states"][0]["current_decision"] == NEW_PLAN
+            assert visible["living_states"] == []
+            assert NEW_PLAN not in str(visible) and ENTITY not in str(visible)
             assert "保险库" not in str(visible) and not visible.get("provisional_facts")
-            assert visible["withheld_entity_ids"] == []
+            assert "withheld_entity_ids" not in visible
 
 
 def test_plan_trace_only_follows_decided_as_edges_to_active_cards():

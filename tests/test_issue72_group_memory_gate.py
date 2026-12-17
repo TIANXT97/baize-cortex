@@ -89,19 +89,19 @@ def test_server_group_scope_filters_private_cards_and_drafts():
             tc.post("/v1/cortex/add", json={"session_id": sid, "content": "私人影院显式事实 暗号青檀", "category": "fact", "reason": "r"})
 
             legacy = tc.post("/v1/recall", json={"query": QUERY_BOTH}).json()
-            assert "scope" not in legacy and any(s["entity_id"] == PRIVATE_ID for s in legacy["living_states"])
+            assert legacy["scope"] == "group" and legacy["living_states"] == []
 
             dm = tc.post("/v1/recall", json={"query": QUERY_BOTH, "scope": "dm"}).json()
             assert dm["scope"] == "dm" and any(s["entity_id"] == PRIVATE_ID for s in dm["living_states"])
 
-            for scope in ("group", "forum", "", "weird"):
+            for scope in ("group", "forum", "", "weird", None):
                 body = tc.post("/v1/recall", json={"query": QUERY_BOTH, "scope": scope}).json()
                 assert body["scope"] == "group", scope
-                assert [s["entity_id"] for s in body["living_states"]] == [OPEN_ID]
+                assert body["living_states"] == []
                 assert PRIVATE_NAME not in str(body) and PRIVATE_TEXT not in str(body)
-                assert "facts" not in body["living_states"][0]["metadata"], "卡片 facts 群里不出"
+                assert OPEN_NAME not in str(body) and OPEN_TEXT not in str(body)
                 assert "混入的会话事实乙" not in str(body)
-                assert PRIVATE_ID in body["withheld_entity_ids"]
+                assert PRIVATE_ID not in str(body) and OPEN_ID not in str(body)
 
             for query in ("暗号青檀", "私人影院的草稿想法", "青檀 草稿 显式事实 影院"):
                 body = tc.post("/v1/recall", json={"query": query, "scope": "group"}).json()
@@ -154,7 +154,7 @@ def test_client_matrix_with_gateway_session_ids():
                 client.bind_session(sid, chat_type)
                 text = client.prefetch(QUERY_BOTH, session_id=sid, as_text=True)
                 assert (PRIVATE_NAME in text) is sees_private, (chat_type, text)
-                assert (OPEN_NAME in text) is True, (chat_type, text)
+                assert (OPEN_NAME in text) is sees_private, (chat_type, text)
                 assert ("混入的会话事实乙" in text) is sees_private, (chat_type, text)
 
             assert PRIVATE_NAME not in client.prefetch(QUERY_BOTH, session_id="never_bound_20000101_000000_0a0b0c0d", as_text=True)
@@ -168,9 +168,9 @@ def test_client_old_server_without_scope_echo_injects_nothing_in_group():
             _populate(tc)
 
             def old_server(url, body, headers, timeout):
-                body = {k: v for k, v in body.items() if k != "scope"}
+                body = {**body, "scope": "dm"}
                 resp = tc.post(url.split("testserver", 1)[1], json=body, headers=headers)
-                return resp.status_code, resp.json(), dict(resp.headers)
+                return resp.status_code, {key: value for key, value in resp.json().items() if key != "scope"}, dict(resp.headers)
 
             client = CortexClient("http://testserver", None, GATEWAY_SESSION, Outbox(os.path.join(d, "o.jsonl")), transport=old_server)
             handler, loggers = _capture("baize.cortex_plugin")
@@ -180,7 +180,8 @@ def test_client_old_server_without_scope_echo_injects_nothing_in_group():
                 assert client.prefetch(QUERY_BOTH) == []
             finally:
                 _release(handler, loggers)
-            assert any("memory gate CLOSED" in m and "'group'" in m for m in handler.messages), handler.messages
+            assert any("memory gate scope=group" in m for m in handler.messages), handler.messages
+            assert all(PRIVATE_NAME not in m and PRIVATE_TEXT not in m for m in handler.messages)
 
             client.bind_session("dm_sess_20261023", "dm")
             assert PRIVATE_NAME in client.prefetch(QUERY_BOTH, session_id="dm_sess_20261023", as_text=True), "dm 在旧服务端上行为不变"
@@ -205,12 +206,12 @@ def test_client_second_layer_filters_a_misbehaving_server():
             text = client.prefetch("任意查询内容", as_text=True)
         finally:
             _release(handler, loggers)
-        assert OPEN_NAME in text and OPEN_TEXT in text
+        assert text == ""
         for leaked in (PRIVATE_NAME, "私有定案", "草稿泄露", "候选泄露", "不应出现", "混入的会话事实乙", "旧墓碑"):
             assert leaked not in text, leaked
         line = next(m for m in handler.messages if "memory gate scope=group" in m)
-        assert PRIVATE_ID in line and "scratchpad:9" in line and "'group'" in line
-        assert PRIVATE_NAME not in line and "私有定案" not in line, "日志只写 entity_id,不写卡片内容"
+        assert PRIVATE_ID not in line and "scratchpad:9" not in line and OPEN_ID not in line
+        assert PRIVATE_NAME not in line and "私有定案" not in line, "日志不写项目标识或正文"
 
 
 def test_shared_scopes_survive_client_rebuild():
@@ -300,7 +301,8 @@ def test_replay_group_request_does_not_surface_private_cards():
             finally:
                 _release(handler, loggers)
             joined = "\n".join(handler.messages)
-            assert PRIVATE_ID in joined and "proj:general_decisions" in joined and "memory gate scope=group" in joined
+            assert "memory gate scope=group" in joined
+            assert PRIVATE_ID not in joined and "proj:general_decisions" not in joined
             assert PRIVATE_TEXT not in joined and "清单基线" not in joined
 
             client.bind_session("dm_session_20261026", "dm")

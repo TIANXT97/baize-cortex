@@ -35,7 +35,7 @@ def test_high_freq_gram_inside_card_name_does_not_qualify():
         conn, router = _env(d)
         try:
             _put(conn, "proj:baize_memory", "白泽记忆", "白泽项目的记忆中枢架构")
-            out = router.recall("随便聊聊今天记忆里有什么")
+            out = router.recall("随便聊聊今天记忆里有什么", scope="dm")
             assert out["strategy"] == "NO_MATCH", out
             assert out["living_states"] == []
         finally:
@@ -47,7 +47,7 @@ def test_single_gram_hitting_body_only_still_blocked():
         conn, router = _env(d)
         try:
             _put(conn, "proj:schedule", "甲乙丙丁项目", "时间管理规范")
-            out = router.recall("现在时间怎么样")
+            out = router.recall("现在时间怎么样", scope="dm")
             assert out["strategy"] == "NO_MATCH", out
             assert out["living_states"] == []
         finally:
@@ -59,7 +59,7 @@ def test_two_gram_body_hits_still_qualify():
         conn, router = _env(d)
         try:
             _put(conn, "proj:dimension", "戊项目", "时间管理与空间规划")
-            out = router.recall("时间空间")
+            out = router.recall("时间空间", scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH", out
             assert out["state"]["entity_id"] == "proj:dimension", out
         finally:
@@ -72,7 +72,7 @@ def test_full_alias_word_in_long_query_hits_direct():
         conn, router = _env(d)
         try:
             _put(conn, "proj:feishu_card", "流式卡片", "飞书消息用卡片展示更新", aliases=["示例仓库"])
-            out = router.recall(REPRO_QUERY)
+            out = router.recall(REPRO_QUERY, scope="dm")
             assert out["strategy"] == "LIVING_STATE_DIRECT", out
             assert out["state"]["entity_id"] == "proj:feishu_card", out
         finally:
@@ -85,7 +85,7 @@ def test_full_name_word_in_long_query_hits_direct():
         conn, router = _env(d)
         try:
             _put(conn, "proj:feishu_card", "流式卡片", "飞书消息用卡片展示更新")
-            out = router.recall("我们现在用的流式卡片是不是该升级了")
+            out = router.recall("我们现在用的流式卡片是不是该升级了", scope="dm")
             assert out["strategy"] == "LIVING_STATE_DIRECT", out
             assert out["state"]["entity_id"] == "proj:feishu_card", out
         finally:

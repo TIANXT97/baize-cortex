@@ -675,9 +675,9 @@ def test_routed_facts_never_leak_into_group_recall_and_visibility_is_kept():
                 assert marker not in json.dumps(group, ensure_ascii=False), query
             private_view = router.recall("阿尔法枢纽服务", scope="group")
             assert ALPHA not in [s["entity_id"] for s in private_view.get("living_states", [])]
-            assert ALPHA in private_view["withheld_entity_ids"]
+            assert ALPHA not in json.dumps(private_view, ensure_ascii=False)
             visible_view = router.recall("贝塔路由网关", scope="group")
-            assert BETA in [s["entity_id"] for s in visible_view.get("living_states", [])]
+            assert visible_view["living_states"] == []
         finally:
             conn.close()
 

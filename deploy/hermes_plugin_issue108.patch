@@ -1,0 +1,9 @@
+--- a/plugins/cortex/__init__.py
++++ b/plugins/cortex/__init__.py
+@@ -234,3 +234,6 @@
+         self._last_recalled = []
++        if not self._is_dm_scope(session_id):
++            return ""
++
+         if not query or len(query.strip()) < 2:
+             return ""

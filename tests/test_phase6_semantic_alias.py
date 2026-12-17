@@ -69,7 +69,7 @@ def test_natural_language_recall_hits_alias_directly():
             )
             DreamConsolidator(conn, archive_dir=os.path.join(d, "arc")).run_consolidation()
 
-            out = CognitiveRecallRouter(conn).recall("流式卡片 transport 定的什么")
+            out = CognitiveRecallRouter(conn).recall("流式卡片 transport 定的什么", scope="dm")
             assert out["strategy"] == "LIVING_STATE_DIRECT"
             assert out["state"]["entity_id"] == "proj:feishu_streaming"
             assert out["state"]["current_decision"] == "transport 固定为 edit"
@@ -82,7 +82,7 @@ def test_decision_text_fallback_when_no_alias():
         conn = init_db(os.path.join(d, "f.db"))
         try:
             LivingStateManager(conn).update_decision("proj:x", "X", "流式卡片使用 transport 固定为 edit")
-            out = CognitiveRecallRouter(conn).recall("transport 定的什么")
+            out = CognitiveRecallRouter(conn).recall("transport 定的什么", scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH"
             assert out["state"]["entity_id"] == "proj:x"
         finally:

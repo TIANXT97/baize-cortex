@@ -92,10 +92,10 @@ def test_mcp_tools_round_trip():
                 "superseded_plan": "A", "killed_reason": "慢",
             })
             assert out["tombstones"][0]["plan"] == "A"
-            assert tools.get_living_state({"entity_id": "proj:m"})["current_decision"] == "B"
-            assert [s["entity_id"] for s in tools.list_active_states({})] == ["proj:m"]
+            assert tools.get_living_state({"entity_id": "proj:m", "scope": "dm"})["current_decision"] == "B"
+            assert [s["entity_id"] for s in tools.list_active_states({"scope": "dm"})] == ["proj:m"]
             assert tools.scratchpad_log({"session_id": "s", "role": "user", "raw_text": "hi"})["id"] > 0
-            ranking = tools.recall_ppr({"seed_nodes": {"x": 1.0}})
+            ranking = tools.recall_ppr({"seed_nodes": {"x": 1.0}, "scope": "dm"})
             assert ranking == [{"node_id": "x", "energy": 1.0}]
         finally:
             conn.close()
@@ -113,7 +113,7 @@ def test_stdio_jsonrpc_protocol():
                 "arguments": {"entity_id": "proj:s", "display_name": "S", "new_decision": "方案"},
             }},
             {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
-                "name": "baize_get_living_state", "arguments": {"entity_id": "proj:s"},
+                "name": "baize_get_living_state", "arguments": {"entity_id": "proj:s", "scope": "dm"},
             }},
             {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "nope"}},
             {"jsonrpc": "2.0", "id": 6, "method": "unknown/method"},

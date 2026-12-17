@@ -34,7 +34,7 @@ def _add(tc, text):
 
 
 def _recall(tc, query, **extra):
-    resp = tc.post("/v1/recall", json={"query": query, **extra})
+    resp = tc.post("/v1/recall", json={"query": query, "scope": "dm", **extra})
     assert resp.status_code == 200, resp.text
     return resp.json()
 
@@ -133,7 +133,7 @@ def test_fusion_is_read_only():
             rows = conn.execute("SELECT * FROM scratchpad_log").fetchall()
             card = "SELECT entity_id, display_name, version, status, current_decision, metadata_json, updated_at FROM living_states"
             cards = conn.execute(card).fetchall()
-            out = CognitiveRecallRouter(conn).recall(NATURAL_QUERY)
+            out = CognitiveRecallRouter(conn).recall(NATURAL_QUERY, scope="dm")
             assert out["strategy"] == "DECISION_TEXT_MATCH" and out["provisional_facts"]
             assert not conn.in_transaction
             assert conn.execute("SELECT * FROM scratchpad_log").fetchall() == rows
