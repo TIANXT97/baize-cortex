@@ -1,0 +1,6 @@
+source=/data/home/.hermes/state.db mode=read-only
+blocks=726 median=1172 p90=21940 max=30352
+limit=2000 complete=386/726 (53.2%) retained=940994/4309958 (21.8%) reduced=78.2%
+limit=4000 complete=522/726 (71.9%) retained=1466331/4309958 (34.0%) reduced=66.0%
+limit=8000 complete=559/726 (77.0%) retained=2184449/4309958 (50.7%) reduced=49.3%
+benchmark_exit=0
