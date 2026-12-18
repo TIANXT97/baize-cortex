@@ -1,0 +1,13 @@
+Review follow-up focused regression; adapter source is copied before patch staging.
+06afc1cd09e4464765f582b73ae45d6ad2b51138c7e91813ab60a4f8c5dadcda  /data/home/.hermes/plugins/cortex/__init__.py
+..........................                                               [100%]
+=============================== warnings summary ===============================
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+  /data/baize-cortex/.venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+26 passed, 1 warning in 1.24s
+
+pytest_exit=0
+06afc1cd09e4464765f582b73ae45d6ad2b51138c7e91813ab60a4f8c5dadcda  /data/home/.hermes/plugins/cortex/__init__.py

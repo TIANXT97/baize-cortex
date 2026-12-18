@@ -51,6 +51,29 @@ def test_budget_keeps_every_card_decision_and_marks_only_final_partial_line():
     )
 
 
+def test_overlong_primary_lines_keep_one_marked_character_per_card_within_budget():
+    lines = [
+        InjectionLine(
+            {"id": f"proj:{card}", "kind": "living_state", "text": "定案" + "内容" * 80},
+            f"- [{card}] ",
+            "定案" + "内容" * 80,
+            f"proj:{card}",
+            True,
+        )
+        for card in ("甲", "乙", "丙")
+    ]
+    minimum = sum(len(line.prefix) + 1 + len(TRUNCATION_MARKER) for line in lines)
+    budget = minimum + len(lines) - 1
+
+    selected = budget_injection_lines(lines, max_chars=budget)
+    rendered = [text for _, text in selected]
+
+    assert len("\n".join(rendered)) == budget
+    assert all(text.startswith(line.prefix) for text, line in zip(rendered, lines))
+    assert all(text.endswith(TRUNCATION_MARKER) for text in rendered)
+    assert all(len(text) > len(line.prefix) + len(TRUNCATION_MARKER) for text, line in zip(rendered, lines))
+
+
 def test_budget_uses_two_rounds_and_raw_client_count_matches_rendered_lines(monkeypatch):
     monkeypatch.setenv(INJECT_MAX_CHARS_ENV, "220")
 
@@ -109,6 +132,12 @@ def test_invalid_budget_falls_back_to_default_and_warns(monkeypatch, caplog):
     with caplog.at_level(logging.WARNING, logger="baize.injection_budget"):
         assert configured_injection_max_chars() == DEFAULT_INJECT_MAX_CHARS
     assert "invalid" in caplog.text
+
+
+def test_default_budget_is_used_when_environment_variable_is_unset(monkeypatch):
+    monkeypatch.delenv(INJECT_MAX_CHARS_ENV, raising=False)
+
+    assert configured_injection_max_chars() == DEFAULT_INJECT_MAX_CHARS == 4000
 
 
 if __name__ == "__main__":

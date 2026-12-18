@@ -29,3 +29,19 @@
 ## 运行态边界
 
 本轮未改动 `/data/home/.hermes` 运行文件，也未重启服务或 Hermes；当前运行态仍需在审核合并后按部署流程应用补丁、重启并重新执行进程内验收。仓库侧已验证补丁可应用且语法正确，不能据此宣称线上已加载。
+
+## PR 审核跟进
+
+2026-12-18，审核指出 `tests/test_issue108_hermes_adapter.py` 对已包含 #108 的部署副本再次运行 `patch` 时会自动反向应用，移除 Hermes DM 前置闸。已将部署补丁应用改为先识别已应用标记、仅使用 `patch --forward`，并增加「从未打补丁到应用，再重复执行仍不反向修改」的回归测试。当前部署源码上的适配器测试会复制源码到仓库内临时目录再验证；前后 SHA-256 相同，没有改动实际适配器文件。
+
+同时补上超长定案行的最小渲染长度（保留至少一个正文字符和截断标记）、未设置环境变量时默认 4000 字符的直接测试，并更正 `prefetch(as_text=False)` 的预算后列表返回契约说明。
+
+| 结果文件 | 范围 | 结果 |
+| --- | --- | --- |
+| `review-before-adapter-py313.txt` | 修复前在当前部署副本上复现审核指出的问题 | 1 failed，确认 group 恶意合成记忆被泄露；源文件哈希前后不变 |
+| `review-focused-py313.txt` | 当前部署源码适配器、补丁幂等、预算、#108 与 #72 回归 | 26 passed，1 warning；部署源码哈希前后相同 |
+| `review-full-py313.txt` | 修复后完整测试；随后排除既有 Hermes 基线文件复跑 | 完整：464 passed、1 个已知基线失败、2 skipped；排除基线文件复跑：460 passed、2 skipped、1 个无关 #78 时间戳边界失败 |
+
+完整套件的唯一失败仍为 `tests/test_issue105_pr2_hermes_lock.py` 中 Hermes `MemoryStore._detect_external_drift` 缺失。排除该文件的复跑另遇 `tests/test_issue78_tombstone_history_rollback.py` 对 dry-run 与真实执行 `at` 时间戳做逐秒精确比较的边界波动（相差 1 秒）；完整套件同次运行中该测试通过。本次没有修改这两个范围外的测试或实现。
+
+审核反馈修复只在 PR 分支中，尚未合并或部署；运行中的 Cortex/Hermes 未重启，仍需合并后按部署流程应用补丁并执行进程内验收。

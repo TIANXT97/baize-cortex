@@ -327,8 +327,8 @@ class CortexClient:
     def prefetch(self, query: str, top_k: int = 5, *, session_id: str = "", as_text: bool = False) -> Any:
         """Recall relevant memories via /v1/recall,按会话范围(dm / group)过滤。
 
-        When as_text=True, formats the memories into a newline-delimited prompt block
-        matching Hermes MemoryProvider -> str contract. When False, returns the raw List[Dict].
+        When as_text=True, formats the budgeted memories into a newline-delimited prompt block
+        matching Hermes MemoryProvider -> str contract. When False, returns the budgeted List[Dict].
         """
         if not query or len(query.strip()) < 2:
             return "" if as_text else []

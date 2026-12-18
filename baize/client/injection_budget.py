@@ -64,7 +64,7 @@ def configured_injection_max_chars(raw: Optional[str] = _UNSET) -> int:
 
 
 def _minimum_rendered_length(line: InjectionLine) -> int:
-    return len(line.prefix) + len(TRUNCATION_MARKER)
+    return len(line.prefix) + 1 + len(TRUNCATION_MARKER)
 
 
 def _render_within(line: InjectionLine, available: int) -> Optional[str]:

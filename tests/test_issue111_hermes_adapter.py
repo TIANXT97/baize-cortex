@@ -6,12 +6,12 @@ import logging
 import os
 from pathlib import Path
 import shutil
-import subprocess
 import tempfile
 from unittest import SkipTest
 
 from baize.client.injection_budget import InjectionLine, budget_injection_lines, configured_injection_max_chars
 from baize.core.visibility import SCOPE_DM
+from tests._hermes_patch import apply_patch_once
 
 
 def test_deployed_adapter_budget_patch_renders_only_budgeted_lines(monkeypatch):
@@ -25,13 +25,7 @@ def test_deployed_adapter_budget_patch_renders_only_budgeted_lines(monkeypatch):
         target.parent.mkdir(parents=True)
         shutil.copyfile(adapter_source, target)
         patch_path = Path(__file__).resolve().parents[1] / "deploy" / "hermes_plugin_issue111.patch"
-        result = subprocess.run(
-            ["patch", "--batch", "--fuzz=0", "-p1", "-i", str(patch_path)],
-            cwd=directory,
-            capture_output=True,
-            text=True,
-        )
-        assert result.returncode == 0, result.stderr
+        apply_patch_once(target, patch_path, "from baize.client.injection_budget import")
         tree = ast.parse(target.read_text(encoding="utf-8"))
         provider = next(node for node in tree.body if isinstance(node, ast.ClassDef))
         methods = [
