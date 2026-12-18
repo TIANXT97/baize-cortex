@@ -8,6 +8,7 @@ import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
+from baize.client.injection_budget import InjectionLine, budget_injection_lines, configured_injection_max_chars
 from baize.client.outbox import Outbox
 from baize.client.recall import extract_memories
 from baize.core.normalization import idempotency_key, normalize_content
@@ -326,25 +327,45 @@ class CortexClient:
     def prefetch(self, query: str, top_k: int = 5, *, session_id: str = "", as_text: bool = False) -> Any:
         """Recall relevant memories via /v1/recall,按会话范围(dm / group)过滤。
 
-        When as_text=True, formats the memories into a newline-delimited prompt block
-        matching Hermes MemoryProvider -> str contract. When False, returns the raw List[Dict].
+        When as_text=True, formats the budgeted memories into a newline-delimited prompt block
+        matching Hermes MemoryProvider -> str contract. When False, returns the budgeted List[Dict].
         """
         if not query or len(query.strip()) < 2:
             return "" if as_text else []
         try:
             body = self.recall_scoped(query, top_k, session_id=session_id)
             memories = extract_memories(body) if body is not None else []
-            if not as_text:
-                return memories
-            if not memories:
-                return ""
-            lines = []
+            state_ids = {
+                str(item.get("id"))
+                for item in memories
+                if item.get("kind") == "living_state" and item.get("id")
+            }
+            seen_groups = set()
+            candidates = []
             for item in memories:
-                kind = item.get("kind", "fact")
+                kind = str(item.get("kind", "fact"))
+                item_id = str(item.get("id", ""))
+                if kind == "living_state":
+                    group_id = item_id
+                    primary = True
+                elif item_id.startswith("fact:") and ":" in item_id[5:]:
+                    group_id = item_id[5:].rsplit(":", 1)[0]
+                    primary = group_id not in state_ids and group_id not in seen_groups
+                else:
+                    group_id = item_id
+                    primary = group_id not in seen_groups
+                seen_groups.add(group_id)
                 display = item.get("display_name")
-                prefix = f"[{display}] " if display else ""
-                lines.append(f"- [{kind}] {prefix}{item.get('text', '')}")
-            return "\n".join(lines)
+                prefix = f"- [{kind}] "
+                if display:
+                    prefix += f"[{display}] "
+                candidates.append(InjectionLine(item, prefix, str(item.get("text", "")), group_id, primary))
+            selected = budget_injection_lines(candidates, configured_injection_max_chars())
+            if not as_text:
+                return [item for item, _ in selected]
+            if not selected:
+                return ""
+            return "\n".join(text for _, text in selected)
         except Exception:
             log.exception("prefetch 失败,本轮不注入记忆")
             return "" if as_text else []

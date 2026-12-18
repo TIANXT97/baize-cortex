@@ -1,0 +1,112 @@
+Full suite after PR review fixes
+.................................................................F...... [ 15%]
+........................................................................ [ 30%]
+.......ss............................................................... [ 46%]
+........................................................................ [ 61%]
+........................................................................ [ 77%]
+........................................................................ [ 92%]
+...................................                                      [100%]
+=================================== FAILURES ===================================
+____________ test_cortex_written_file_does_not_trigger_hermes_drift ____________
+
+    def test_cortex_written_file_does_not_trigger_hermes_drift():
+        if not hermes_available():
+            print("  (未找到 Hermes 安装,跳过 _detect_external_drift 验证)")
+            return
+        entries = [know_entry(i, 240) for i in range(1, 8)]
+        with workspace(memory=entries) as ws:
+            os.environ["CORTEX_MEMORY_MIGRATION"] = "apply"
+            report = ws.migrator(FakeLLM()).run_file("MEMORY.md", "drift")
+            assert report["status"] == "done" and ws.read("MEMORY.md") != "\n§\n".join(entries)
+            env = {**os.environ, "HERMES_HOME": ws.home, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [HERMES_PY, WORKER, AGENT_DIR, "drift", str(LIMIT_MEMORY), str(LIMIT_USER)],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+>           assert out.returncode == 0, out.stderr[-500:]
+E           AssertionError: Traceback (most recent call last):
+E               File "/data/baize-cortex/tests/_hermes_store_worker.py", line 41, in <module>
+E                 drift = store._detect_external_drift("memory", raw)
+E                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E             AttributeError: 'MemoryStore' object has no attribute '_detect_external_drift'
+E             
+E           assert 1 == 0
+E            +  where 1 = CompletedProcess(args=['/usr/local/lib/hermes-agent/venv/bin/python', '/data/baize-cortex/tests/_hermes_store_worker.p...   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: \'MemoryStore\' object has no attribute \'_detect_external_drift\'\n').returncode
+
+tests/test_issue105_pr2_hermes_lock.py:171: AssertionError
+=============================== warnings summary ===============================
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+  /data/baize-cortex/.venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_issue105_pr2_hermes_lock.py::test_cortex_written_file_does_not_trigger_hermes_drift
+1 failed, 464 passed, 2 skipped, 1 warning in 39.44s
+
+full_pytest_exit=1
+
+Full suite excluding the independently confirmed Hermes baseline file
+........................................................................ [ 15%]
+........................................................................ [ 31%]
+...ss..................................................F................ [ 46%]
+........................................................................ [ 62%]
+........................................................................ [ 77%]
+........................................................................ [ 93%]
+...............................                                          [100%]
+=================================== FAILURES ===================================
+________ test_consolidate_dry_run_is_a_true_preview_and_writes_nothing _________
+
+    def test_consolidate_dry_run_is_a_true_preview_and_writes_nothing():
+        with tempfile.TemporaryDirectory() as d, _env(CORTEX_DAY_JUDGE="apply"):
+            archive = os.path.join(d, "cold")
+            with TestClient(_app(d)) as tc:
+                conn = tc.app.state.conn
+                _card(tc)
+                _log(tc, f"{ENTITY} 改为 {MEMCACHED}")
+                _log(tc, "proj:newcard 定案:全新的定案")
+                _log(tc, "随便聊聊今天的天气", hint=None)
+                before = _dump(conn)
+    
+                preview = tc.post("/v1/sleep/consolidate", json={"dry_run": True}).json()
+                assert _dump(conn) == before, "dry_run 前后逐表一致"
+                assert not os.path.exists(archive) or os.listdir(archive) == [], "dry_run 不写冷归档"
+                assert not conn.in_transaction
+                assert preview["status"] == "dry_run" and preview["dry_run"] is True
+                assert preview["updated_states"] == [] and preview["archived_logs"] == 0 and preview["archive_file"] is None
+                assert preview["would_archive_logs"] == 2
+                assert sorted(preview["would_update_states"]) == [ENTITY, "proj:newcard"]
+                by_id = {c["entity_id"]: c for c in preview["changes"]}
+                swap = by_id[ENTITY]
+                assert swap["change"] == "decision_replaced" and (swap["version_from"], swap["version_to"]) == (1, 2)
+                assert (swap["decision_from"], swap["decision_to"]) == (REDIS, MEMCACHED)
+                assert [t["plan"] for t in swap["tombstones_added"]] == [REDIS]
+                assert by_id["proj:newcard"]["change"] == "new_card"
+    
+                real = tc.post("/v1/sleep/consolidate", json={}).json()
+                assert real["status"] == "ok" and sorted(real["updated_states"]) == sorted(preview["would_update_states"])
+                assert real["archived_logs"] == preview["would_archive_logs"]
+                card = _state(tc)
+                assert card["current_decision"] == swap["decision_to"] and card["version"] == swap["version_to"]
+>               assert card["tombstones"] == swap["tombstones_added"], "预览的墓碑与真实执行一致"
+E               AssertionError: 预览的墓碑与真实执行一致
+E               assert [{'plan': '使用...cached', ...}] == [{'plan': '使用...cached', ...}]
+E                 
+E                 At index 0 diff: {'plan': '使用 Redis 做缓存', 'killed_reason': '被新定案取代', 'version': 1, 'superseded_by': 'Memcached', 'at': '2026-12-18 03:30:19', 'source': 'consolidation', 'source_log_ids': [1]} != {'plan': '使用 Redis 做缓存', 'killed_reason': '被新定案取代', 'version': 1, 'superseded_by': 'Memcached', 'at': '2026-12-18 03:30:18', 'source': 'consolidation', 'source_log_ids': [1]}
+E                 Use -v to get more diff
+
+tests/test_issue78_tombstone_history_rollback.py:318: AssertionError
+=============================== warnings summary ===============================
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+  /data/baize-cortex/.venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_issue78_tombstone_history_rollback.py::test_consolidate_dry_run_is_a_true_preview_and_writes_nothing
+1 failed, 460 passed, 2 skipped, 1 warning in 36.33s
+
+filtered_pytest_exit=1
+
+Hermes deployed adapter source hash (before/after test run)
+06afc1cd09e4464765f582b73ae45d6ad2b51138c7e91813ab60a4f8c5dadcda  /data/home/.hermes/plugins/cortex/__init__.py

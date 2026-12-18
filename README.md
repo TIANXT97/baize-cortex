@@ -281,6 +281,12 @@ RestartSec=10min
 - 获得进程诊断授权后，用与现用 Hermes 相同版本的 CPython 3.14 执行 `python3.14 -c 'import sys; sys.remote_exec(<Hermes_PID>, "/data/baize-cortex/deploy/probe_issue108_hermes_inprocess.py")'`。脚本只调用进程中已加载的方法，以隔离实例及内存 transport 验证最终渲染，不导入或替换插件、不修改真实会话、不访问模型或生产数据库。诊断异步执行，应核对结果文件的 PID、时间及所有检查项，不能以派发成功代替通过。
 - 部署记录、原始结果及两类探针的验证边界见 `docs/test-results/issue108/README.md`。
 
+### 单轮记忆注入预算（Issue #111）
+
+- `/v1/recall` 保留完整候选卡；最终注入由仓库 `CortexClient` 与 Hermes 部署副本共同执行 `CORTEX_INJECT_MAX_CHARS` 字符预算，默认 4000，非法或非正值回退默认并告警。
+- 第一轮每张命中卡各取一条定案行，第二轮按原顺序补 facts；最后一条放不下时在预算内追加 `…(已截断)`，不输出无标记半行。客户端 raw 结果、Hermes `_last_recalled` 与 `recall_status().count` 都只统计实际注入行。
+- 独立部署副本的补丁为 `deploy/hermes_plugin_issue111.patch`，必须在依赖的仓库代码更新后应用；原始测试、三档样本对照和运行态边界见 `docs/test-results/issue111/README.md`。
+
 ### 常驻层（Issue #105）
 
 常驻层放每个会话都要遵守的少量硬规则，开场由插件原样注入，不靠关键词召回，也不占 `MEMORY.md` 的字数上限。

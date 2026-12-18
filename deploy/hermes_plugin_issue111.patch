@@ -1,0 +1,65 @@
+--- a/plugins/cortex/__init__.py
++++ b/plugins/cortex/__init__.py
+@@ -36,4 +36,5 @@
+     CortexClient, SessionScopes, CATEGORIES, MAX_CONTENT, MAX_REASON
+ )
++from baize.client.injection_budget import InjectionLine, budget_injection_lines, configured_injection_max_chars
+ from baize.core.normalization import normalize_content, idempotency_key
+ from baize.core.visibility import SCOPE_DM
+@@ -250,23 +251,27 @@
+             if data is None:
+                 return ""
+             living_states = data.get("living_states", [])
+-            recalled = []
++            candidates = []
+             for s in living_states:
+                 display_name = s.get("display_name") or s.get("entity_id", "")
+                 content = s.get("current_decision") or s.get("content", "")
+                 aliases = (s.get("metadata") or {}).get("aliases", s.get("aliases", []))
+-                recalled.append({
++                recalled = {
+                     "id": s.get("entity_id", ""),
+                     "content": f"[{display_name}] {content}",
+                     "source": "scratchpad_provisional" if s.get("provisional") else "living_state",
+                     "confidence": s.get("confidence", 0.5 if s.get("provisional") else 1.0),
+                     "aliases": aliases,
+                     "created_at": s.get("created_at") or s.get("updated_at") or "",
+-                })
++                }
++                card_id = str(s.get("entity_id") or "")
++                stamp = str(recalled.get("created_at") or "")[:16]
++                label = f"{recalled['source']} · {stamp}" if stamp else recalled["source"]
++                candidates.append(InjectionLine(recalled, f"- [{label}] ", recalled["content"], card_id, True))
+                 facts = (s.get("metadata") or {}).get("facts") or []
+                 for fact in facts:
+                     if isinstance(fact, dict) and fact.get("text"):
+-                        recalled.append({
++                        recalled_fact = {
+                             "id": f"fact:{s.get('entity_id')}:{fact.get('id')}",
+                             "content": f"[{display_name} 事实] {fact.get('text')}",
+                             "source": "living_state_fact",
+@@ -276,16 +281,15 @@
+                                 fact.get("created_at") or s.get("created_at")
+                                 or s.get("updated_at") or ""
+                             ),
+-                        })
+-            self._last_recalled = recalled
+-            if not recalled:
++                        }
++                        stamp = str(recalled_fact.get("created_at") or "")[:16]
++                        label = f"{recalled_fact['source']} · {stamp}" if stamp else recalled_fact["source"]
++                        candidates.append(InjectionLine(recalled_fact, f"- [{label}] ", recalled_fact["content"], card_id, False))
++            selected = budget_injection_lines(candidates, configured_injection_max_chars())
++            self._last_recalled = [item for item, _ in selected]
++            if not selected:
+                 return ""
+-            formatted_lines = []
+-            for item in recalled:
+-                stamp = str(item.get("created_at") or "")[:16]
+-                label = f"{item['source']} · {stamp}" if stamp else item["source"]
+-                formatted_lines.append(f"- [{label}] {item['content']}")
+-            return "\n".join(formatted_lines)
++            return "\n".join(text for _, text in selected)
+         except Exception as e:
+             logger.warning("Cortex prefetch failed (fail-closed, nothing injected): %s", e)
+             self._last_recalled = []

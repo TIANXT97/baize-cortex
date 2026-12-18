@@ -325,6 +325,7 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 
 - **Hermes MemoryProvider 契约对齐**：Hermes 核心调度层 `agent/turn_context.py` 与 `MemoryManager` 要求 `prefetch(self, query: str, *, session_id: str = "") -> str`。若返回非字符串（如 `List`），消费端执行 `.strip()` 会抛出 `AttributeError` 并被调度层 `suppress(Exception)` 静默吞噬。因此插件端将结构化提取出的记忆格式化为换行分隔自然文本（`- [source] [display_name] content`），空召回返回 `""`；
 - **状态指示器透明化**：实现 `recall_status() -> Optional[RecallStatus]`，在上轮命中记忆条数 $>0$ 时返回 `RecallStatus(provider_label="baize-cortex", count=N, glyph="🧠")`，驱动前端渲染召回提示；
+- **单轮注入预算（Issue #111）**：`/v1/recall` 仍返回完整候选卡，实际注入边界由仓库客户端和 Hermes 部署副本共同执行 `CORTEX_INJECT_MAX_CHARS` 字符预算（默认 4000，非法或非正值回退并告警）。第一轮按命中卡各取一条定案行，第二轮按原顺序补事实；最后一条放不下时在预算内加 `…(已截断)`，只将实际注入行计入客户端结果和 Hermes `recall_status().count`。部署副本的同语义变更由 `deploy/hermes_plugin_issue111.patch` 维护；
 - **群聊安全闸门（Fail-closed，Issue #72 重写）**：旧闸靠 `session_id` 字符串判断（含 `:group:` 或以 `oc_` 开头），而网关实际传入的 session_id 形如 `YYYYMMDD_HHMMSS_xxxxxxxx`，闸从未触发，已删除。新规则：
   - **只认显式 `chat_type`**：Hermes 在 `initialize(session_id, **kwargs)` 里传入 `chat_type`（飞书适配器规范成 `dm` / `group` / `forum`）。插件按 `session_id` 在 `SessionScopes` 里登记，同一个 provider 实例服务多个会话也不会串。只有 `dm` / `p2p` / `private` / `direct` 算私聊；`group`、`forum`、空值、缺失、未知值、session_id 查不到映射，一律按群聊。
   - **会话切换**：`on_session_switch` 不带 `chat_type`。仅当切换原因是 `compression` 或 `new_session` 且新会话尚未登记时，才继承父会话的 chat_type；`resume` 等可能换到别的聊天，不继承，按群聊处理。显式传入的值优先于继承。
