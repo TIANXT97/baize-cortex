@@ -1,0 +1,92 @@
+COMMAND: git status --short --branch
+## docs/111-runtime-acceptance
+ M baize/intelligence/phase_detector.py
+?? baize.db-shm
+?? baize.db-wal
+?? baize.db.bak-20261027T0608-pre88
+?? baize.db.bak-20261027T0841-pre94
+?? baize.db.bak-20261101T0655-pre-relocate95
+?? baize.db.bak-20261118T0220-pre104
+?? baize.db.bak-20261118T0300-pre-cards
+?? baize.db.bak-20261118T0324-pre-userprofile
+?? baize.db.bak-20261118T0429-pre106
+?? baize.db.bak-20261118T0724-pre-resident2
+?? baize.db.bak-20261118T0901-pre107
+?? baize/intelligence/phase_detector.py.bak-pre-drex-v2-20261217-094145
+?? cold_archive/
+?? docs/test-results/issue111/deployed-hermes-inprocess.json
+?? docs/test-results/issue111/runtime-deployment-20261218.txt
+
+COMMAND: git remote -v
+origin	https://github.com/TIANXT97/baize-cortex.git (fetch)
+origin	https://github.com/TIANXT97/baize-cortex.git (push)
+
+COMMAND: git rev-parse HEAD origin/main
+c94281c01104744e7317ef0aefa407cd5c8f08cb
+c94281c01104744e7317ef0aefa407cd5c8f08cb
+
+COMMAND: GitHub PR #112 metadata
+{"headRefOid":"7c8bd68c8e0dadfbc8f2d61a1988382a1464ce38","mergeCommit":{"oid":"c94281c01104744e7317ef0aefa407cd5c8f08cb"},"mergeStateStatus":"UNKNOWN","mergeable":"UNKNOWN","number":112,"state":"MERGED","url":"https://github.com/TIANXT97/baize-cortex/pull/112"}
+
+COMMAND: GitHub PR #110 metadata
+{"headRefOid":"aea7886dfb887a01c9689d2d7d3449ca08d2d656","mergeCommit":{"oid":"a42a03b2993c32d20bf9b99101b4883a5e535e6c"},"number":110,"state":"MERGED","url":"https://github.com/TIANXT97/baize-cortex/pull/110"}
+
+COMMAND: GitHub issue #111 metadata
+{"number":111,"state":"CLOSED","title":"feat(cortex): 单轮记忆注入设总预算并按卡公平截断，避免整卡事实无限展开","url":"https://github.com/TIANXT97/baize-cortex/issues/111"}
+
+COMMAND: Cortex service status
+MainPID=754265
+NRestarts=2
+ExecMainStartTimestamp=Fri 2026-12-18 14:41:28 CST
+ActiveState=active
+SubState=running
+
+COMMAND: Cortex health
+{"status":"ok","recall_policy":"explicit-dm-only-v1","version":"2.0.0-alpha","day_judge":"log_only","modules":{"storage":"ready","scratchpad":"ready","living_state":"ready","graph":"ready","ppr":"ready"}}
+COMMAND: Hermes service status
+MainPID=756624
+NRestarts=2
+ExecMainStartTimestamp=Fri 2026-12-18 14:53:42 CST
+ActiveState=active
+SubState=running
+
+COMMAND: Hermes process
+ 756624 Fri Dec 18 14:53:41 2026    2172 /data/home/.hermes/tools/python-3.14.9+20261021-linux-x64/bin/python3 -I -c import sys, runpy; sys.path.insert(0, '/usr/local/lib/hermes-agent'); sys.argv = ['/usr/local/bin/hermes', 'gateway', 'run']; sys._hermes_relaunched = True; runpy.run_path('/usr/local/bin/hermes', run_name='__main__')
+
+COMMAND: deployed adapter stat and hash
+adapter=/data/home/.hermes/plugins/cortex/__init__.py|mtime=2026-12-18 14:33:41.626924201 +0800|bytes=15204
+e72aa4228b9a29d33d7822d984e996239c5d3dcf3afc7aafb0a046cadbf87803  /data/home/.hermes/plugins/cortex/__init__.py
+
+COMMAND: adapter backup stat and hash
+backup=/home/tianxt/.hermes/backups/cortex-init-before-issue111-20261218-143222.py|mtime=2026-12-17 23:05:28.729661872 +0800|bytes=14609
+06afc1cd09e4464765f582b73ae45d6ad2b51138c7e91813ab60a4f8c5dadcda  /home/tianxt/.hermes/backups/cortex-init-before-issue111-20261218-143222.py
+
+COMMAND: SQLite Backup API backup stat and hash
+backup=/home/tianxt/.hermes/backups/baize-before-issue111-20261218-143548.db|mtime=2026-12-18 14:35:48.526859309 +0800|bytes=2605056
+efae95144d23c68d08d8feb9993923d608c2e0a7b99756f04b6482bddaf6ea4b  /home/tianxt/.hermes/backups/baize-before-issue111-20261218-143548.db
+
+FILE: docs/test-results/issue111/deployed-hermes-inprocess.json
+{
+  "pid": 756624,
+  "checked_at": "2026-12-18T07:25:36.825504+00:00",
+  "production_objects_modified": false,
+  "network_or_model_calls": 0,
+  "production_db_or_outbox_writes": 0,
+  "loaded_adapter_modules": 1,
+  "loaded_provider_type": "CortexProvider",
+  "loaded_via_production_memory_loader": true,
+  "checks": {
+    "adapter_0_non_dm_final_render_empty": true,
+    "adapter_0_dm_render_and_budget_pass": true
+  },
+  "details": {
+    "adapter_0": {
+      "configured_budget_chars": 4000,
+      "rendered_chars": 4000,
+      "rendered_rows": 4,
+      "last_recalled_count": 4,
+      "truncation_marker_present": true
+    }
+  },
+  "running_hermes_process_loaded_policy": "PASS"
+}

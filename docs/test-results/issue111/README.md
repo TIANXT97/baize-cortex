@@ -44,4 +44,13 @@
 
 完整套件的唯一失败仍为 `tests/test_issue105_pr2_hermes_lock.py` 中 Hermes `MemoryStore._detect_external_drift` 缺失。排除该文件的复跑另遇 `tests/test_issue78_tombstone_history_rollback.py` 对 dry-run 与真实执行 `at` 时间戳做逐秒精确比较的边界波动（相差 1 秒）；完整套件同次运行中该测试通过。本次没有修改这两个范围外的测试或实现。
 
-审核反馈修复只在 PR 分支中，尚未合并或部署；运行中的 Cortex/Hermes 未重启，仍需合并后按部署流程应用补丁并执行进程内验收。
+上述审核跟进记录描述的是合并前状态；随后已按本节部署流程完成适配器应用、服务重启和进程内验收。
+
+## 部署后运行态验收（2026-12-18）
+
+- PR #112 已 squash 合并到 `main`，合并提交：`c94281c01104744e7317ef0aefa407cd5c8f08cb`；本地 `main` 与 `origin/main` 一致。PR head 为 `7c8bd68`，合并前检查为 CLEAN，正文含 `Closes #111`。
+- 适配器先备份后严格正向应用 `deploy/hermes_plugin_issue111.patch`（`--forward --batch --fuzz=0`），AST 解析通过。部署文件 SHA-256 为 `e72aa4228b9a29d33d7822d984e996239c5d3dcf3afc7aafb0a046cadbf87803`，mtime `2026-12-18 14:33:41 +0800`。
+- Cortex 已通过 SQLite Backup API 备份数据库，完整性检查为 `ok`；备份 SHA-256 为 `efae95144d23c68d08d8feb9993923d608c2e0a7b99756f04b6482bddaf6ea4b`。
+- Cortex PID `754265` 于 `2026-12-18 14:41:28 CST` 启动，`NRestarts=2`，`/health` 返回 `status=ok` 与 `recall_policy=explicit-dm-only-v1`。Hermes PID `756624` 于 `2026-12-18 14:53:42 CST` 启动，`NRestarts=2`；适配器 mtime 早于新进程启动。Hermes 使用延时后台任务重启，未打断当时正在运行的会话。
+- 使用同版本 CPython 3.14.9 的 `sys.remote_exec`，在运行中的 Hermes PID 内通过生产 `plugins.memory` loader 加载 `CortexProvider`，随后仅构造隔离 provider 与合成输入：非 DM 最终渲染为空，DM 召回与预算通过，预算 `4000` 字符，渲染 `4` 行且 `_last_recalled=4`，截断标记存在；无网络/模型调用、生产数据库或 Outbox 写入。原始 JSON：`deployed-hermes-inprocess.json`；完整命令输出：`runtime-deployment-20261218.txt`。
+- 部署后回归：`37 passed, 1 warning`。完整套件原始结果及唯一既有 Hermes 兼容基线失败仍按上文保留，未扩大范围；未处理 #100、#97、#64。
