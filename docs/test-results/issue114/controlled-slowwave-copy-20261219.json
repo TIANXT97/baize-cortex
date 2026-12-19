@@ -1,0 +1,103 @@
+{
+  "date": "2026-12-19",
+  "mode": "controlled_database_copy_dry_run",
+  "llm_client_type": "OpenAICompatClient",
+  "llm_client_is_none": false,
+  "model_calls": 1,
+  "model_call_durations_seconds": [
+    0.087
+  ],
+  "elapsed_seconds": 0.09,
+  "switches": {
+    "day_judge": "log_only",
+    "fact_routing": "log",
+    "batch_judge": false,
+    "memory_migration": "dry_run"
+  },
+  "report": {
+    "status": "dry_run",
+    "dry_run": true,
+    "archived_logs": 0,
+    "updated_states": [],
+    "archive_file": null,
+    "would_archive_logs": 1,
+    "would_update_states": [
+      "proj:issue114_slowwave"
+    ],
+    "changes": [
+      {
+        "entity_id": "proj:issue114_slowwave",
+        "change": "new_card",
+        "version_from": null,
+        "version_to": 1,
+        "decision_from": null,
+        "decision_to": "受控副本模型路径演练",
+        "tombstones_added": [],
+        "facts_added": 0,
+        "aliases_added": 0,
+        "folded_log_ids": [
+          2985
+        ]
+      }
+    ],
+    "skipped_explicit": [],
+    "batch_judge": {
+      "status": "skipped_dry_run"
+    },
+    "candidates": {
+      "verified": 0,
+      "rejected": [],
+      "skipped": []
+    },
+    "routing": {
+      "mode": "log",
+      "summary": {
+        "anchor": 0,
+        "verdict": 0,
+        "name": 0,
+        "model": 0,
+        "written": 0,
+        "would_write": 0,
+        "would_route": 0,
+        "deferred": 0,
+        "pending": 0,
+        "stale": 0,
+        "exploratory": 0,
+        "superseded": 0,
+        "model_calls": 0,
+        "model_call_limit": 10,
+        "pending_reasons": {}
+      },
+      "items": [],
+      "card_suggestions": []
+    },
+    "resident_budget": {
+      "mode": "dry_run",
+      "before": {
+        "dm_total": 802,
+        "dm_budget": 1500,
+        "group_total": 373,
+        "group_budget": 600
+      },
+      "triggered": false,
+      "merged": [],
+      "rejected_merges": [],
+      "demoted": [],
+      "model_calls": 0,
+      "notes": [],
+      "status": "below_threshold",
+      "after": {
+        "dm_total": 802,
+        "dm_budget": 1500,
+        "group_total": 373,
+        "group_budget": 600
+      }
+    },
+    "memory_migration": {
+      "date": "2026-12-19",
+      "runs": [],
+      "count": 0
+    }
+  },
+  "production_write": false
+}
