@@ -1,0 +1,180 @@
+Issue #114 deployment evidence — 2026-12-19 Asia/Shanghai
+
+== pre-fix现场复核 (2026-12-19 23:49 CST) ==
+Timezone=Asia/Shanghai
+systemd-analyze verify: baize-cortex.service reported Environment keys in [Install] and ignored them (7 lines); values intentionally omitted.
+systemctl show baize-cortex: Environment=PYTHONPATH=/data/baize-cortex PYTHONUNBUFFERED=1; DropInPaths=
+现役 PID 873: CORTEX_COUNT=0
+slowwave.timer NEXT=Sun 2026-12-20 19:00:00 CST (old bare local-time schedule)
+
+== fixed unit syntax ==
+baize_cortex_verify=PASS (no baize-cortex [Install] Environment warning)
+/etc/systemd/system/hermes-feishu.service:13: Invalid environment assignment, ignoring: <REDACTED>
+
+== final timedatectl ==
+Timezone=Asia/Shanghai
+
+== final service manager state (CORTEX values redacted) ==
+MainPID=73360
+NRestarts=0
+ExecMainStartTimestamp=Sat 2026-12-19 23:51:43 CST
+Environment=PYTHONPATH=/data/baize-cortex PYTHONUNBUFFERED=1 CORTEX_SYSTEMONE_DREX_URL=<REDACTED> CORTEX_SYSTEMONE_DREX_KEY=<REDACTED> CORTEX_SYSTEMONE_OPENJEV_URL=<REDACTED> CORTEX_SYSTEMONE_OPENJEV_KEY=<REDACTED> CORTEX_LLM_URL=<REDACTED> CORTEX_LLM_KEY=<REDACTED> CORTEX_REASONING_MODEL=<REDACTED>
+ActiveState=active
+SubState=running
+DropInPaths=
+
+== final running process environment names ==
+PID=73360
+CORTEX_LLM_KEY
+CORTEX_LLM_URL
+CORTEX_REASONING_MODEL
+CORTEX_SYSTEMONE_DREX_KEY
+CORTEX_SYSTEMONE_DREX_URL
+CORTEX_SYSTEMONE_OPENJEV_KEY
+CORTEX_SYSTEMONE_OPENJEV_URL
+CORTEX_COUNT=7
+  73360 Sat Dec 19 23:51:43 2026     408 /data/baize-cortex/.venv/bin/python3 /data/baize-cortex/.venv/bin/uvicorn baize.server.app:create_app --factory --host 127.0.0.1 --port 8768
+
+== health ==
+{"status":"ok","recall_policy":"explicit-dm-only-v1","version":"2.0.0-alpha","day_judge":"log_only","modules":{"storage":"ready","scratchpad":"ready","living_state":"ready","graph":"ready","ppr":"ready"}}
+
+== timer unit and calendar ==
+[Unit]
+Description=每日北京时间 03:00（Asia/Shanghai）跑慢波蒸馏
+
+[Timer]
+OnCalendar=*-*-* 03:00:00 Asia/Shanghai
+# 云机重启/维护窗口跨过触发点时补跑，避免「慢波悄悄停了」
+Persistent=true
+Unit=baize-cortex-slowwave.service
+
+[Install]
+Normalized form: *-*-* 03:00:00 Asia/Shanghai
+    Next elapse: Sun 2026-12-20 03:00:00 CST
+       (in UTC): Sat 2026-12-19 19:00:00 UTC
+       From now: 3h 1min left
+   Iteration #2: Mon 2026-12-21 03:00:00 CST
+       (in UTC): Sun 2026-12-20 19:00:00 UTC
+       From now: 1 day 3h left
+
+== list-timers ==
+NEXT                                 LEFT LAST                              PASSED UNIT                        ACTIVATES
+Sun 2026-12-20 03:00:00 CST       3h 1min Sat 2026-12-19 19:00:27 CST 4h 58min ago baize-cortex-slowwave.timer baize-cortex-slowwave.service
+Fri 2027-01-01 20:00:00 CST 1 week 5 days Tue 2026-12-15 16:47:04 CST            - baize-cortex-purge.timer    baize-cortex-purge.service
+
+2 timers listed.
+
+== Hermes untouched ==
+MainPID=66943
+ExecMainStartTimestamp=Sat 2026-12-19 23:29:42 CST
+ActiveState=active
+SubState=running
+
+== controlled database copy drill ==
+backup_path=/home/tianxt/.hermes/backups/baize-issue114-drill-20261219-235614.db
+backup_integrity=ok; controlled_scratchpad_rows=1; SQLite Backup API used; production DB/WAL untouched
+9cf6ff727a4432d405b589f08d7c3f15bc116686a25a0d0bbcd91a08efb5f0f8  /home/tianxt/.hermes/backups/baize-issue114-drill-20261219-235614.db
+raw_result=docs/test-results/issue114/controlled-slowwave-copy-20261219.json
+{
+  "date": "2026-12-19",
+  "mode": "controlled_database_copy_dry_run",
+  "llm_client_type": "OpenAICompatClient",
+  "llm_client_is_none": false,
+  "model_calls": 1,
+  "model_call_durations_seconds": [
+    0.087
+  ],
+  "elapsed_seconds": 0.09,
+  "switches": {
+    "day_judge": "log_only",
+    "fact_routing": "log",
+    "batch_judge": false,
+    "memory_migration": "dry_run"
+  },
+  "report": {
+    "status": "dry_run",
+    "dry_run": true,
+    "archived_logs": 0,
+    "updated_states": [],
+    "archive_file": null,
+    "would_archive_logs": 1,
+    "would_update_states": [
+      "proj:issue114_slowwave"
+    ],
+    "changes": [
+      {
+        "entity_id": "proj:issue114_slowwave",
+        "change": "new_card",
+        "version_from": null,
+        "version_to": 1,
+        "decision_from": null,
+        "decision_to": "受控副本模型路径演练",
+        "tombstones_added": [],
+        "facts_added": 0,
+        "aliases_added": 0,
+        "folded_log_ids": [
+          2985
+        ]
+      }
+    ],
+    "skipped_explicit": [],
+    "batch_judge": {
+      "status": "skipped_dry_run"
+    },
+    "candidates": {
+      "verified": 0,
+      "rejected": [],
+      "skipped": []
+    },
+    "routing": {
+      "mode": "log",
+      "summary": {
+        "anchor": 0,
+        "verdict": 0,
+        "name": 0,
+        "model": 0,
+        "written": 0,
+        "would_write": 0,
+        "would_route": 0,
+        "deferred": 0,
+        "pending": 0,
+        "stale": 0,
+        "exploratory": 0,
+        "superseded": 0,
+        "model_calls": 0,
+        "model_call_limit": 10,
+        "pending_reasons": {}
+      },
+      "items": [],
+      "card_suggestions": []
+    },
+    "resident_budget": {
+      "mode": "dry_run",
+      "before": {
+        "dm_total": 802,
+        "dm_budget": 1500,
+        "group_total": 373,
+        "group_budget": 600
+      },
+      "triggered": false,
+      "merged": [],
+      "rejected_merges": [],
+      "demoted": [],
+      "model_calls": 0,
+      "notes": [],
+      "status": "below_threshold",
+      "after": {
+        "dm_total": 802,
+        "dm_budget": 1500,
+        "group_total": 373,
+        "group_budget": 600
+      }
+    },
+    "memory_migration": {
+      "date": "2026-12-19",
+      "runs": [],
+      "count": 0
+    }
+  },
+  "production_write": false
+}
