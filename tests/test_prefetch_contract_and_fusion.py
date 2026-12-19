@@ -97,12 +97,12 @@ def test_loose_decision_match_no_longer_hides_unconsolidated_fact():
             assert fid in ids
 
 
-def test_narrow_queries_still_use_fallback_and_consolidated_fact_stops_being_provisional():
+def test_narrow_queries_use_immediate_card_and_consolidated_fact_stays_nonprovisional():
     with tempfile.TemporaryDirectory() as d:
         with TestClient(_app(d)) as tc:
             _card(tc)
             fid = _add(tc, "proj:baize 修复上线实测 commit 0b8b352 已验收")
-            assert _recall(tc, "0b8b352")["strategy"] == "SCRATCHPAD_EXPLICIT_FALLBACK"
+            assert _recall(tc, "0b8b352")["strategy"] == "DECISION_TEXT_MATCH"
             assert _recall(tc, "修复上线实测")["source_log_ids"] == [fid]
 
             tc.post("/v1/sleep/consolidate", json={})
@@ -230,7 +230,7 @@ if __name__ == "__main__":
     test_fallback_facts_are_exposed_as_provisional_living_states()
     test_ppr_resolved_state_is_exposed()
     test_loose_decision_match_no_longer_hides_unconsolidated_fact()
-    test_narrow_queries_still_use_fallback_and_consolidated_fact_stops_being_provisional()
+    test_narrow_queries_use_immediate_card_and_consolidated_fact_stays_nonprovisional()
     test_living_card_direct_hit_is_unchanged()
     test_fusion_is_read_only()
     test_extract_memories_parses_old_and_new_response_shapes()
