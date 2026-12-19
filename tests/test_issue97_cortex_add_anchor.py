@@ -4,6 +4,7 @@ import tempfile
 
 from fastapi.testclient import TestClient
 
+from baize.client.plugin import WRITE_FAILED_ORIGIN
 from baize.server.app import create_app
 
 
@@ -16,14 +17,18 @@ def _app(directory):
     return create_app(os.path.join(directory, "issue97.db"), os.path.join(directory, "cold"))
 
 
-def _decision(tc, entity_id, display_name, decision, aliases=None):
-    metadata = {"aliases": aliases} if aliases is not None else None
+def _decision(tc, entity_id, display_name, decision, aliases=None, visibility=None):
+    metadata = {}
+    if aliases is not None:
+        metadata["aliases"] = aliases
+    if visibility is not None:
+        metadata["visibility"] = visibility
     payload = {
         "entity_id": entity_id,
         "display_name": display_name,
         "new_decision": decision,
     }
-    if metadata is not None:
+    if metadata:
         payload["metadata"] = metadata
     response = tc.post("/v1/living-state/decision", json=payload)
     assert response.status_code == 200, response.text
@@ -80,6 +85,42 @@ def test_leading_anchor_is_written_and_recalled_before_consolidation():
             assert after["current_decision"] == before["current_decision"]
             assert after["tombstones"] == before["tombstones"]
             assert [fact["id"] for fact in after["metadata"]["facts"]] == [added["id"]]
+
+
+def _add_failed_user_write(tc, content):
+    response = tc.post(
+        "/v1/cortex/add",
+        json={
+            "session_id": "issue97-failed-user",
+            "content": content,
+            "category": "fact",
+            "reason": "issue97 failed write",
+            "origin": WRITE_FAILED_ORIGIN,
+            "moved_from": "USER.md",
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_user_file_failed_write_routes_to_stored_profile_anchor_once():
+    with tempfile.TemporaryDirectory() as directory:
+        with TestClient(_app(directory)) as tc:
+            _decision(tc, "proj:user_profile", "用户档案", "用户档案定案", visibility="private")
+            _decision(tc, ALPHA, "阿尔法枢纽", "阿尔法定案")
+            content = f"{ALPHA} USER.md 失败写入事实 CORTEX97_FAILED"
+            added = _add_failed_user_write(tc, content)
+
+            assert added["routed_to"] == "proj:user_profile"
+            assert added["queued"] is False
+            assert [fact["id"] for fact in _facts(tc, ALPHA)] == []
+            assert [fact["id"] for fact in _facts(tc, "proj:user_profile")] == [added["id"]]
+            assert _facts(tc, "proj:user_profile")[0]["text"] == f"proj:user_profile {content}"
+
+            report = tc.post("/v1/sleep/consolidate", json={}).json()
+            assert report["archived_logs"] == 1, report
+            assert [fact["id"] for fact in _facts(tc, ALPHA)] == []
+            assert [fact["id"] for fact in _facts(tc, "proj:user_profile")] == [added["id"]]
 
 
 def test_alias_anchor_routes_to_the_active_card():

@@ -369,9 +369,12 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
 
         conn = app.state.conn
         with lock:
+            if failed_write and body.moved_from == USER_FILE:
+                anchor, _ = user_profile_anchor(conn)
+                stored = f"{anchor} {raw_content}" if anchor else raw_content
             existing = app.state.scratchpad.find_by_idempotency_key(key)
             if existing:
-                route_status, route_target = _explicit_anchor_route(app.state.living, content)
+                route_status, route_target = _explicit_anchor_route(app.state.living, stored)
                 touch_after_add(body.origin)
                 return {
                     **deduplicated(existing, agent_id),
@@ -381,16 +384,13 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     "route_status": route_status,
                 }
             if failed_write:
-                if body.moved_from == USER_FILE:
-                    anchor, _ = user_profile_anchor(conn)
-                    stored = f"{anchor} {raw_content}" if anchor else raw_content
                 same = conn.execute(
                     "SELECT id, agent_id FROM scratchpad_log WHERE phase_hint = 'explicit_addition' "
                     "AND expired_at IS NULL AND reason = ? AND raw_text IN (?, ?) ORDER BY id LIMIT 1",
                     (reason, raw_content, stored),
                 ).fetchone()
                 if same:
-                    route_status, route_target = _explicit_anchor_route(app.state.living, content)
+                    route_status, route_target = _explicit_anchor_route(app.state.living, stored)
                     touch_after_add(body.origin)
                     return {
                         **deduplicated(same, agent_id),
@@ -403,7 +403,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 new_id = app.state.scratchpad.add_explicit(
                     body.session_id, stored, body.category, reason, key, agent_id, commit=False
                 )
-                route_status, route_target = _explicit_anchor_route(app.state.living, content)
+                route_status, route_target = _explicit_anchor_route(app.state.living, stored)
                 if route_target is not None:
                     current = app.state.living.get_state(route_target)
                     created_at = conn.execute(
@@ -442,7 +442,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 conn.rollback()
                 existing = app.state.scratchpad.find_by_idempotency_key(key)
                 if existing:
-                    route_status, route_target = _explicit_anchor_route(app.state.living, content)
+                    route_status, route_target = _explicit_anchor_route(app.state.living, stored)
                     return {
                         **deduplicated(existing, agent_id),
                         "idempotency_key": key,
