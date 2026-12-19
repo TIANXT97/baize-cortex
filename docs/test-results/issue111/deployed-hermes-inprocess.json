@@ -1,0 +1,24 @@
+{
+  "pid": 756624,
+  "checked_at": "2026-12-18T07:25:36.825504+00:00",
+  "production_objects_modified": false,
+  "network_or_model_calls": 0,
+  "production_db_or_outbox_writes": 0,
+  "loaded_adapter_modules": 1,
+  "loaded_provider_type": "CortexProvider",
+  "loaded_via_production_memory_loader": true,
+  "checks": {
+    "adapter_0_non_dm_final_render_empty": true,
+    "adapter_0_dm_render_and_budget_pass": true
+  },
+  "details": {
+    "adapter_0": {
+      "configured_budget_chars": 4000,
+      "rendered_chars": 4000,
+      "rendered_rows": 4,
+      "last_recalled_count": 4,
+      "truncation_marker_present": true
+    }
+  },
+  "running_hermes_process_loaded_policy": "PASS"
+}
