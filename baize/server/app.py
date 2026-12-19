@@ -8,7 +8,7 @@ import sqlite3
 import threading
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -106,6 +106,7 @@ class DecisionIn(BaseModel):
     superseded_plan: Optional[str] = None
     killed_reason: Optional[str] = None
     metadata: Optional[Dict[str, Any]] = None
+    mode: Literal["replace", "append"] = "replace"
 
 
 class PPRIn(BaseModel):
@@ -151,6 +152,15 @@ class RollbackIn(BaseModel):
     entity_id: str
     to_version: Optional[int] = None
     history_id: Optional[int] = None
+    dry_run: bool = True
+
+
+class TombstoneIn(BaseModel):
+    entity_id: str
+    action: Literal["delete", "edit"]
+    index: Optional[StrictInt] = None
+    plan: Optional[str] = None
+    new_plan: Optional[str] = None
     dry_run: bool = True
 
 
@@ -491,6 +501,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 body.killed_reason,
                 body.metadata,
                 source="api:decision",
+                mode=body.mode,
             )
 
     @app.get("/v1/living-state/{entity_id}/history")
@@ -676,6 +687,24 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
             try:
                 return app.state.living.rollback(
                     body.entity_id, body.to_version, body.history_id, body.dry_run, source="rollback"
+                )
+            except LookupError as exc:
+                raise HTTPException(status_code=404, detail=str(exc))
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.post("/v1/admin/living-state/tombstones")
+    def admin_update_tombstone(body: TombstoneIn, request: Request):
+        authenticate(request)
+        with lock:
+            try:
+                return app.state.living.update_tombstone(
+                    body.entity_id,
+                    body.action,
+                    index=body.index,
+                    plan=body.plan,
+                    new_plan=body.new_plan,
+                    dry_run=body.dry_run,
                 )
             except LookupError as exc:
                 raise HTTPException(status_code=404, detail=str(exc))

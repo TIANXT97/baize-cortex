@@ -53,6 +53,7 @@
 - **展示名保护**：`display_name == entity_id` 视为“黑户”，慢波合成或 `POST /v1/admin/backfill-display-names` 可将其转正为自然语言名称；已有的良好名称不会被覆盖；
 - **可见性（Issue #72）**：`metadata.visibility == "group_ok"` 才表示该卡可以出现在群聊召回里，缺省即私人，无需迁移。`LivingStateManager.set_visibility` 只改该键，不动版本、定案与 `updated_at`；管理入口为 `POST /v1/admin/living-state/visibility`（见 §8.1）。夜间整理与 `update_decision` 合并 metadata 时保留该键，`seed_initial_assets` 重新写入时同样保留已有的值。群聊视图不返回卡片 `facts` 与墓碑（见 §3.2 末尾）；
 - **自动墓碑（Issue #78）**：`LivingStateManager.update_decision` 在新定案替换旧定案时给旧定案留一条墓碑，记在 `tombstones_json`。字段：`plan`（被取代的方案文本）、`killed_reason`、`version`（被替换的版本号）、`superseded_by`（新定案的前 200 字）、`at`（UTC，`YYYY-MM-DD HH:MM:SS`）、`source`（改动来源）、`source_log_ids`（仅夜间整理会带，折叠的草稿行 id，最多 20 个）。显式传入 `superseded_plan` 时按它留一条（`killed_reason` 缺省为「推翻更新」）；自动留的那一条 `killed_reason` 固定为「被新定案取代」，只在旧定案与新定案不同（规范化空白后）、且没有被显式墓碑覆盖时才留。「覆盖」指显式墓碑的文本与旧定案相等，或一方包含另一方且较短的至少 2 个字（`tombstone_covers`）。新建卡、旧定案为空、仅空白差异、定案没变（只改 facts / 别名 / 展示名）都不留；旧格式的墓碑（没有 `superseded_by` / `at` / `source` / `source_log_ids`）照常加载；
+- **追加定案与墓碑修正（Issue #97 第 2 阶段）**：`update_decision(mode="replace")` 是默认模式，旧客户端行为不变；`mode="append"` 以空行分隔追加内容，照常递增版本并保存旧卡历史，但绕过显式与自动墓碑。HTTP `POST /v1/living-state/decision` 与 MCP `baize_update_decision` 暴露同一模式。管理端点 `POST /v1/admin/living-state/tombstones`（鉴权，默认 `dry_run=true`）按 0 起始索引或墓碑 `plan` 精确匹配单条执行删除/编辑；内容匹配不唯一返回 `422`。实际变更前先快照历史（`admin:tombstone`），递增卡片版本，仅改墓碑列表；定案、metadata 与图谱不变。生产清理按 `docs/ISSUE97_STAGE2_OPERATIONS.md` 先预览，须负责人另行确认后执行；本阶段不直接改生产数据；
 - **墓碑与 `decided_as` 的关系**：两者各自独立。墓碑在卡片里记录文本和原因；`decided_as` 边在图谱里记录哪个方案节点是现行方案及其时态。夜间整理（以及回滚）为现行定案建方案节点（`plan_node_id`，即 `sha1(实体|定案文本)` 的前 12 位，该哈希口径不可改，否则已有的边会失联）并连 `decided_as` 边，同时把指向旧方案的现役边置为失效。通过 `POST /v1/living-state/decision` 或 MCP 直接改定案时只写卡片（留墓碑、存历史），不写图谱；
 - **卡片历史（Issue #78）**：每次卡片内容变化前，先把旧版本存进 `living_state_history`（§2.6），再改卡；
 - **回滚（Issue #78）**：`POST /v1/admin/living-state/rollback`（鉴权，`dry_run` 默认 `true`）把卡片恢复为某条历史快照。目标：缺省为最近一条内容与当前不同的快照（比较展示名、定案、metadata（忽略 `visibility`）、墓碑）；`to_version` 取该版本号最新的一条；`history_id` 精确指定；二者同时给返回 `422`，目标不存在 `404`。恢复展示名、定案、metadata、墓碑；版本号继续递增（当前版本 + 1），不复用；在 `BEGIN IMMEDIATE` 事务里先把回滚前的状态存一份历史（来源 `rollback`），所以回滚本身也能再回滚。内容与当前相同（响应 `changed: false`）时不落库、不涨版本。**可见性保留当前值**：`visibility` 是用户手动设定的访问控制而不是定案内容，按历史恢复会让一次回滚悄悄改变群聊可见范围，所以写回时用当前值（响应 `visibility_kept`）。图谱：只对已经有 `decided_as` 边的实体，把现役边同步到恢复后的定案（响应 `graph` 为 `would_sync` / `no_decided_as_edges` / `unchanged` / `synced`）。不碰草稿流和冷归档，不恢复 `status`；
@@ -129,7 +130,7 @@
 | `source` | TEXT NOT NULL | 取代该版本的那次改动的来源 |
 | `note` | TEXT | 备注，回滚时记录回滚到的快照编号 |
 
-索引 `idx_living_state_history_entity` 建在 `(entity_id, id)` 上。`source` 的取值：`consolidation`（夜间整理）、`api:decision`（`POST /v1/living-state/decision`）、`mcp:update_decision`（MCP）、`backfill_display_names`（黑户展示名转正）、`admin:visibility`（可见性修改，可见性没变不写）、`seed`（`seed_initial_assets`，仅当展示名 / 定案 / metadata / 墓碑任一项与预置值不同才存）、`rollback`（回滚）。召回命中计数（`hit_count`、`last_recalled_at`）不算内容变化，不写历史。新建卡没有旧版本，不写历史。
+索引 `idx_living_state_history_entity` 建在 `(entity_id, id)` 上。`source` 的取值：`consolidation`（夜间整理）、`api:decision`（`POST /v1/living-state/decision`）、`mcp:update_decision`（MCP）、`backfill_display_names`（黑户展示名转正）、`admin:visibility`（可见性修改，可见性没变不写）、`admin:tombstone`（管理员编辑/删除墓碑）、`seed`（`seed_initial_assets`，仅当展示名 / 定案 / metadata / 墓碑任一项与预置值不同才存）、`rollback`（回滚）。召回命中计数（`hit_count`、`last_recalled_at`）不算内容变化，不写历史。新建卡没有旧版本，不写历史。
 
 注意：种子卡写入时版本号固定为 1，覆盖后历史里可能出现同一版本号的多条快照；按 `to_version` 回滚取的是该版本号最新的一条，需要精确指定时用 `history_id`。历史表没有保留与清理策略。读取接口 `GET /v1/living-state/{entity_id}/history`（见 §8.1）。
 
@@ -353,7 +354,7 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 | `/v1/cortex/add` | POST | 显式沉淀（幂等、可推翻旧记录） |
 | `/v1/living-states` | GET | 列出现役活体卡 |
 | `/v1/living-state/{entity_id}` | GET | 读取单张活体卡 |
-| `/v1/living-state/decision` | POST | 就地更新定案并写墓碑；定案被新定案替换时自动给旧定案留墓碑，写卡前先存历史快照（来源 `api:decision`，Issue #78）；不写图谱 |
+| `/v1/living-state/decision` | POST | 就地更新定案并写历史（来源 `api:decision`）；`mode=replace`（缺省）自动留墓碑，`mode=append` 以空行追加且不留墓碑（Issue #97 第 2 阶段）；不写图谱 |
 | `/v1/living-state/{entity_id}/history` | GET | 卡片历史快照，新的在前；`limit` 默认 50、上限 200；卡不存在 `404`（Issue #78） |
 | `/v1/graph/node` · `/v1/graph/edge` · `/v1/graph/invalidate` | POST | 图谱节点、边与失效 |
 | `/v1/graph/active-subgraph` | GET | 现役有效子图 |
@@ -367,6 +368,7 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 | `/v1/admin/living-state/visibility` | POST | 设置活体卡群聊可见性（Issue #72）：入参 `entity_id`、`visibility`（`group_ok` 或 `private`）、`dry_run`（默认 `true`）。`group_ok` 写入 `metadata.visibility`，`private` 移除该键；不改版本、定案与 `updated_at`。非法取值 `422`，卡不存在 `404`；响应含 `before`、`after`、`dry_run`。先用默认 `dry_run` 确认 `before` / `after`，再带 `"dry_run": false` 落库 |
 | `/v1/admin/living-state/rollback` | POST | 把卡片回滚到历史快照：入参 `entity_id`，可选 `to_version` 或 `history_id`（二者不能同时给），`dry_run`（默认 `true`）；保留当前可见性，版本号继续递增，回滚前的状态先存一份历史；目标不存在 `404`，参数冲突 `422`（Issue #78）。响应：`entity_id`、`dry_run`、`changed`、`target`（`history_id`、`version`、`recorded_at`、`source`）、`from` / `to`（`version`、`display_name`、`current_decision`、`tombstones` 条数）、`visibility_kept`、`graph` |
 | `/v1/admin/seed` | POST | 把预置示例卡重置为初始内容（覆盖前内容有变化时存一份历史快照）。**默认返回 `403`**，环境变量 `CORTEX_ALLOW_ADMIN_SEED` 为 `1` / `true` / `on`（忽略大小写与首尾空白）才放行；先过 `authenticate()`，已配置 `CORTEX_AGENT_TOKENS` 时无凭据 `401`、错凭据 `403`（Issue #83） |
+| `/v1/admin/living-state/tombstones` | POST | 按 `index`（0 起始）或精确 `plan` 对墓碑执行 `delete` / `edit`；默认 `dry_run=true`，执行前存历史并递增版本；找不到卡/匹配返回 `404`，无效或歧义定位返回 `422`（Issue #97 第 2 阶段） |
 
 全部 `/v1/*` 端点经 `authenticate()` 凭据校验（`/health` 除外）：未配置 `CORTEX_AGENT_TOKENS` 时放行并归属 `default`；配置后缺失凭据 `401`、凭据无效 `403`。PR #42 起覆盖全部端点，此前仅 `/v1/scratchpad/log`、`/v1/cortex/add`、`/v1/recall` 受保护。
 

@@ -191,6 +191,103 @@ class LivingStateManager:
             raise
         return report
 
+    def update_tombstone(
+        self,
+        entity_id: str,
+        action: str,
+        index: Optional[int] = None,
+        plan: Optional[str] = None,
+        new_plan: Optional[str] = None,
+        dry_run: bool = True,
+        source: str = "admin:tombstone",
+    ) -> Dict[str, Any]:
+        """按数组索引或精确计划文本修正单条墓碑,并为真实变更保存历史。"""
+        if action not in ("delete", "edit"):
+            raise ValueError("action 必须是 delete 或 edit")
+        if (index is None) == (plan is None):
+            raise ValueError("index 与 plan 必须且只能提供一个")
+        if index is not None and index < 0:
+            raise ValueError("index 必须是从 0 开始的非负索引")
+        if plan is not None and not plan.strip():
+            raise ValueError("plan 不能为空")
+        if action == "edit" and (new_plan is None or not new_plan.strip()):
+            raise ValueError("edit 必须提供非空 new_plan")
+        if action == "delete" and new_plan is not None:
+            raise ValueError("delete 不接受 new_plan")
+
+        if dry_run:
+            current = self.get_state(entity_id)
+            if current is None:
+                raise LookupError("living state not found")
+            tombstones = current["tombstones"]
+            target_index = self._tombstone_index(tombstones, index, plan)
+            before = dict(tombstones[target_index])
+            after = None if action == "delete" else {**before, "plan": new_plan.strip()}
+            return {
+                "entity_id": entity_id,
+                "action": action,
+                "dry_run": True,
+                "changed": action == "delete" or before["plan"] != after["plan"],
+                "index": target_index,
+                "before": before,
+                "after": after,
+            }
+
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            current = self.get_state(entity_id)
+            if current is None:
+                raise LookupError("living state not found")
+            tombstones = [dict(tombstone) for tombstone in current["tombstones"]]
+            target_index = self._tombstone_index(tombstones, index, plan)
+            before = dict(tombstones[target_index])
+            if action == "delete":
+                del tombstones[target_index]
+                after = None
+            else:
+                tombstones[target_index]["plan"] = new_plan.strip()
+                after = dict(tombstones[target_index])
+            changed = action == "delete" or before["plan"] != after["plan"]
+            if changed:
+                self.snapshot(entity_id, source, f"{action} 墓碑 #{target_index}")
+                self.conn.execute(
+                    "UPDATE living_states SET version = ?, tombstones_json = ?, updated_at = CURRENT_TIMESTAMP "
+                    "WHERE entity_id = ?",
+                    (
+                        current["version"] + 1,
+                        json.dumps(tombstones, ensure_ascii=False),
+                        entity_id,
+                    ),
+                )
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return {
+            "entity_id": entity_id,
+            "action": action,
+            "dry_run": False,
+            "changed": changed,
+            "index": target_index,
+            "before": before,
+            "after": after,
+        }
+
+    @staticmethod
+    def _tombstone_index(
+        tombstones: List[Dict[str, Any]], index: Optional[int], plan: Optional[str]
+    ) -> int:
+        if index is not None:
+            if index >= len(tombstones):
+                raise ValueError("墓碑索引越界")
+            return index
+        matches = [i for i, tombstone in enumerate(tombstones) if tombstone.get("plan") == plan]
+        if not matches:
+            raise LookupError("墓碑计划未找到")
+        if len(matches) > 1:
+            raise ValueError("墓碑计划匹配多条,请改用 index 精确定位")
+        return matches[0]
+
     def _sync_decision_edge(self, entity_id: str, display_name: str, decision: str) -> None:
         """让现役 decided_as 边指向当前定案(与夜间整理同口径);调用方负责事务。"""
         graph = BiTemporalGraphManager(self.conn)
@@ -258,16 +355,21 @@ class LivingStateManager:
         source: str = "api",
         source_log_ids: Optional[List[int]] = None,
         note: Optional[str] = None,
+        mode: str = "replace",
     ) -> Dict[str, Any]:
-        """就地更新定案,先存旧版本进历史;被取代的方案追加进墓碑区。
+        """就地更新定案并先存旧版本进历史;replace 留墓碑,append 只追加内容。
 
-        显式给了 superseded_plan 就留那一条;旧定案没被它覆盖(或根本没给)而新定案不同时,
-        自动再给旧定案留一条,避免「改为 Y」时旧方案无声消失。
+        replace 显式给了 superseded_plan 就留那一条;旧定案没被它覆盖(或根本没给)而新定案不同时,
+        自动再给旧定案留一条。append 将新内容以空行连接,不生成显式或自动墓碑。
         """
-        cur = self.conn.cursor()
+        if mode not in ("replace", "append"):
+            raise ValueError("mode 必须是 replace 或 append")
         current = self.get_state(entity_id)
         if current is not None:
             self.snapshot(entity_id, source, note)
+
+        if mode == "append" and current is not None and current["current_decision"]:
+            new_decision = f"{current['current_decision']}\n\n{new_decision}"
 
         tombstones: List[Dict[str, Any]] = current["tombstones"] if current else []
         version = (current["version"] + 1) if current else 1
@@ -279,7 +381,7 @@ class LivingStateManager:
         if source_log_ids:
             stamp["source_log_ids"] = list(source_log_ids)[:_MAX_SOURCE_LOG_IDS]
 
-        if superseded_plan:
+        if mode == "replace" and superseded_plan:
             tombstones.append({
                 "plan": superseded_plan,
                 "killed_reason": killed_reason or "推翻更新",
@@ -287,7 +389,7 @@ class LivingStateManager:
                 **stamp,
             })
         old_decision = current["current_decision"] if current else ""
-        if (
+        if mode == "replace" and (
             _squash(old_decision)
             and _squash(old_decision) != _squash(new_decision)
             and not (superseded_plan and tombstone_covers(superseded_plan, old_decision))
@@ -296,7 +398,7 @@ class LivingStateManager:
                 "plan": old_decision, "killed_reason": AUTO_TOMBSTONE_REASON, "version": version - 1, **stamp,
             })
 
-        cur.execute(
+        self.conn.execute(
             """
             INSERT INTO living_states (entity_id, display_name, version, status, current_decision, metadata_json, tombstones_json, updated_at)
             VALUES (?, ?, ?, 'ACTIVE', ?, ?, ?, CURRENT_TIMESTAMP)
