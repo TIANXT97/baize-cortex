@@ -14,7 +14,8 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictInt
 
-from baize.core.consolidator import DreamConsolidator, RelocateError
+from baize.core.consolidator import DreamConsolidator, RelocateError, _anchor_names, _merge_facts
+from baize.core.fact_router import anchor_map_of, leading_anchor_name, resolve_anchor
 from baize.client.plugin import MIRROR_ORIGIN, WRITE_FAILED_ORIGIN
 from baize.core.living_state import LivingStateManager
 from baize.core.memory_migrator import FILES as MEMORY_FILES
@@ -64,6 +65,17 @@ def admin_seed_allowed() -> bool:
 
 def _graph_time() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _explicit_anchor_route(living: LivingStateManager, content: str):
+    """Resolve only a leading cortex anchor against active cards and their aliases."""
+    states = living.list_active_states()
+    anchor_map = anchor_map_of((state["entity_id"], _anchor_names(state)) for state in states)
+    name = leading_anchor_name(content)
+    if name is None:
+        return "no_anchor", None
+    status, entity_id = resolve_anchor(name, anchor_map)
+    return status, entity_id
 
 
 class ScratchpadLogIn(BaseModel):
@@ -359,8 +371,15 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
         with lock:
             existing = app.state.scratchpad.find_by_idempotency_key(key)
             if existing:
+                route_status, route_target = _explicit_anchor_route(app.state.living, content)
                 touch_after_add(body.origin)
-                return {**deduplicated(existing, agent_id), "idempotency_key": key}
+                return {
+                    **deduplicated(existing, agent_id),
+                    "idempotency_key": key,
+                    "routed_to": route_target,
+                    "queued": route_target is None,
+                    "route_status": route_status,
+                }
             if failed_write:
                 if body.moved_from == USER_FILE:
                     anchor, _ = user_profile_anchor(conn)
@@ -371,12 +390,42 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     (reason, raw_content, stored),
                 ).fetchone()
                 if same:
+                    route_status, route_target = _explicit_anchor_route(app.state.living, content)
                     touch_after_add(body.origin)
-                    return {**deduplicated(same, agent_id), "idempotency_key": key}
+                    return {
+                        **deduplicated(same, agent_id),
+                        "idempotency_key": key,
+                        "routed_to": route_target,
+                        "queued": route_target is None,
+                        "route_status": route_status,
+                    }
             try:
                 new_id = app.state.scratchpad.add_explicit(
                     body.session_id, stored, body.category, reason, key, agent_id, commit=False
                 )
+                route_status, route_target = _explicit_anchor_route(app.state.living, content)
+                if route_target is not None:
+                    current = app.state.living.get_state(route_target)
+                    created_at = conn.execute(
+                        "SELECT created_at FROM scratchpad_log WHERE id = ?", (new_id,)
+                    ).fetchone()[0]
+                    fact = {
+                        "id": new_id,
+                        "text": stored,
+                        "category": body.category,
+                        "reason": reason,
+                        "created_at": created_at,
+                    }
+                    facts = _merge_facts(current, [fact])
+                    app.state.living.update_decision(
+                        route_target,
+                        current["display_name"],
+                        current["current_decision"],
+                        metadata={"facts": facts},
+                        commit=False,
+                        source="api:cortex_add",
+                        source_log_ids=[new_id],
+                    )
                 if body.supersedes_id is not None:
                     supersede(conn, "scratchpad_log", new_id, body.supersedes_id, commit=False)
                     old_node, new_node = f"mem:{body.supersedes_id}", f"mem:{new_id}"
@@ -393,13 +442,27 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 conn.rollback()
                 existing = app.state.scratchpad.find_by_idempotency_key(key)
                 if existing:
-                    return {**deduplicated(existing, agent_id), "idempotency_key": key}
+                    route_status, route_target = _explicit_anchor_route(app.state.living, content)
+                    return {
+                        **deduplicated(existing, agent_id),
+                        "idempotency_key": key,
+                        "routed_to": route_target,
+                        "queued": route_target is None,
+                        "route_status": route_status,
+                    }
                 raise
             except Exception:
                 conn.rollback()
                 raise
         touch_after_add(body.origin)
-        return {"id": new_id, "deduplicated": False, "idempotency_key": key}
+        return {
+            "id": new_id,
+            "deduplicated": False,
+            "idempotency_key": key,
+            "routed_to": route_target,
+            "queued": route_target is None,
+            "route_status": route_status,
+        }
 
     @app.get("/v1/living-states")
     def list_living_states(request: Request):
