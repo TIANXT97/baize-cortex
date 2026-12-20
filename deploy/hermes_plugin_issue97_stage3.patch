@@ -1,0 +1,18 @@
+--- a/plugins/cortex/__init__.py
++++ b/plugins/cortex/__init__.py
+@@ -149,13 +149,13 @@
+         return [
+             {
+                 "name": "cortex_add",
+-                "description": "向白泽 Cortex 长期记忆中枢主动沉淀持久事实、行为准则、偏好或工程经验。当 MEMORY.md 空间不足或需要长期保留时使用。",
++                "description": "向白泽 Cortex 长期记忆中枢主动沉淀持久事实、行为准则、偏好或工程经验。要记到某张项目卡，请使用 cortex_add，并把 `proj:<卡的id>` 写在正文最开头；不要自己调接口或改数据库来改卡。正文中间提到卡名不算锚点；`proj:general_decisions` 不是合法目标。",
+                 "parameters": {
+                     "type": "object",
+                     "properties": {
+                         "content": {
+                             "type": "string",
+-                            "description": "要持久化记录的内容（必须不超过 2000 字符）。要归到某张项目卡，就把 `proj:<卡的id>` 写在最开头；正文中间提到卡名不算锚点；不要写 proj:general_decisions。",
++                            "description": "要持久化记录的内容（必须不超过 2000 字符）。",
+                         },
+                         "category": {
+                             "type": "string",
