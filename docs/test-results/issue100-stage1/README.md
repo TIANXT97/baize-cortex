@@ -57,7 +57,7 @@ BAIZE_HERMES_ADAPTER_SOURCE=/data/home/.hermes/backups/cortex-plugin-pre-97stage
 
 ## 适配器补丁
 
-补丁仅新增于仓库 `deploy/hermes_plugin_issue100_stage1.patch`，没有改动部署副本。针对当前 `/data/home/.hermes` 部署副本的只读前向检查（`--dry-run --forward --fuzz=0`）原始输出：
+Hermes 插件实际部署源码位于仓库外；仓库只保存配套补丁 `deploy/hermes_plugin_issue100_stage1.patch`，没有改动部署副本。针对当前 `/data/home/.hermes` 部署副本的只读前向检查（`--dry-run --forward --fuzz=0`）原始输出：
 
 ```text
 checking file plugins/cortex/__init__.py
