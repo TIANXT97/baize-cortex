@@ -81,7 +81,7 @@ def _env(d, name="a.db", llm_client=None):
 
 
 def _add(sp, text, session="s"):
-    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default")
+    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default", source_scope="dm")
 
 
 def _hot(conn):
@@ -408,7 +408,7 @@ def test_pick_winner_thresholds():
 # ---------- 候选路径 ----------
 
 def _candidate(sp, text, category=None):
-    row = sp.append_log("s", "user", text)
+    row = sp.append_log("s", "user", text, source_scope="dm")
     sp.mark_judged(row, "candidate", 0.9, "batch_judge", category)
     sp.conn.commit()
     return row
@@ -487,9 +487,9 @@ def test_approval_without_leading_anchor_stays_hot_and_ignores_recent_card():
             conn, sp, living, consolidator = _env(d)
             try:
                 before = living.get_state(ALPHA)["version"]
-                mid = sp.append_log("s", "user", "我们决定 proj:alpha_hub 改为方案B", phase_hint="approval")
-                bare = sp.append_log("s2", "user", "定案:方案C", phase_hint="approval")
-                unknown_mid = sp.append_log("s3", "user", "结论是 proj:stranger 改为方案D", phase_hint="approval")
+                mid = sp.append_log("s", "user", "我们决定 proj:alpha_hub 改为方案B", phase_hint="approval", source_scope="dm")
+                bare = sp.append_log("s2", "user", "定案:方案C", phase_hint="approval", source_scope="dm")
+                unknown_mid = sp.append_log("s3", "user", "结论是 proj:stranger 改为方案D", phase_hint="approval", source_scope="dm")
                 report = _run(consolidator, mode)
                 assert report["archived_logs"] == 0 and report["updated_states"] == []
                 assert _hot(conn) == [mid, bare, unknown_mid]
@@ -504,9 +504,9 @@ def test_approval_still_inherits_the_session_leading_anchor_and_still_creates_ca
         with tempfile.TemporaryDirectory() as d:
             conn, sp, living, consolidator = _env(d)
             try:
-                sp.append_log("s", "user", "proj:alpha_hub 定案:方案B", phase_hint="approval")
-                sp.append_log("s", "user", "就这么定", phase_hint="approval")
-                sp.append_log("t", "user", "proj:fresh_card 定案:方案Z", phase_hint="approval")
+                sp.append_log("s", "user", "proj:alpha_hub 定案:方案B", phase_hint="approval", source_scope="dm")
+                sp.append_log("s", "user", "就这么定", phase_hint="approval", source_scope="dm")
+                sp.append_log("t", "user", "proj:fresh_card 定案:方案Z", phase_hint="approval", source_scope="dm")
                 report = _run(consolidator, mode)
                 assert sorted(report["updated_states"]) == [ALPHA, "proj:fresh_card"]
                 assert living.get_state(ALPHA)["current_decision"] == "方案B"

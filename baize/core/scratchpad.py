@@ -81,6 +81,7 @@ class ScratchpadManager:
         agent_id: Optional[str] = None,
         category: Optional[str] = None,
         reason: Optional[str] = None,
+        source_scope: Optional[str] = None,
     ) -> int:
         if phase_hint == EXPLICIT_HINT:
             raise ValueError("phase_hint=explicit_addition 仅限 cortex_add 内部路径使用")
@@ -94,11 +95,11 @@ class ScratchpadManager:
         cur = self.conn.execute(
             """
             INSERT INTO scratchpad_log
-                (session_id, role, raw_text, phase_hint, noul_score, idempotency_key, agent_id,
+                (session_id, role, raw_text, source_scope, phase_hint, noul_score, idempotency_key, agent_id,
                  ingested_at, valid_at, judge_status, category, reason)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (session_id, role, raw_text, phase_hint, noul_score, idempotency_key, agent_id, now, now,
+            (session_id, role, raw_text, source_scope, phase_hint, noul_score, idempotency_key, agent_id, now, now,
              judge_status, category, reason),
         )
         self.conn.commit()
@@ -296,16 +297,17 @@ class ScratchpadManager:
         idempotency_key: str,
         agent_id: Optional[str],
         commit: bool = True,
+        source_scope: Optional[str] = None,
     ) -> int:
         now = _utc_now()
         cur = self.conn.execute(
             """
             INSERT INTO scratchpad_log
-                (session_id, role, raw_text, phase_hint, noul_score, category, reason,
+                (session_id, role, raw_text, source_scope, phase_hint, noul_score, category, reason,
                  idempotency_key, agent_id, ingested_at, valid_at, judge_status)
-            VALUES (?, 'user', ?, 'explicit_addition', 0.0, ?, ?, ?, ?, ?, ?, 'done')
+            VALUES (?, 'user', ?, ?, 'explicit_addition', 0.0, ?, ?, ?, ?, ?, ?, 'done')
             """,
-            (session_id, content, category, reason, idempotency_key, agent_id, now, now),
+            (session_id, content, source_scope, category, reason, idempotency_key, agent_id, now, now),
         )
         if commit:
             self.conn.commit()
@@ -340,14 +342,14 @@ class ScratchpadManager:
             where += " AND phase_hint IS NULL AND COALESCE(judge_status, '') <> 'pending'"
         rows = self.conn.execute(
             f"""
-            SELECT id, session_id, role, raw_text, phase_hint, noul_score, created_at, category, reason
+            SELECT id, session_id, role, raw_text, phase_hint, noul_score, created_at, category, reason, source_scope
             FROM scratchpad_log
             WHERE {where}
             ORDER BY id ASC
             """,
             params,
         ).fetchall()
-        return [{**_row_to_log(r), "category": r[7], "reason": r[8]} for r in rows]
+        return [{**_row_to_log(r), "category": r[7], "reason": r[8], "source_scope": r[9]} for r in rows]
 
     def count_pending_for_purge(
         self,
@@ -418,7 +420,7 @@ class ScratchpadManager:
         rows = self.conn.execute(
             """
             SELECT id, session_id, role, raw_text, phase_hint, noul_score, created_at,
-                   expired_at, category, reason
+                   expired_at, category, reason, source_scope
             FROM scratchpad_log
             WHERE phase_hint IS NOT NULL
               AND (? IS NULL OR date(created_at) = ?)
@@ -426,7 +428,7 @@ class ScratchpadManager:
             """,
             (date_str, date_str),
         ).fetchall()
-        return [{**_row_to_log(r), "expired_at": r[7], "category": r[8], "reason": r[9]} for r in rows]
+        return [{**_row_to_log(r), "expired_at": r[7], "category": r[8], "reason": r[9], "source_scope": r[10]} for r in rows]
 
 
 def _purge_filter(

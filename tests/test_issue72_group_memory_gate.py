@@ -268,7 +268,7 @@ def test_visibility_survives_nightly_consolidation_and_reseed():
             living = LivingStateManager(conn)
             living.update_decision("proj:glass_mold", "模具知识库", "旧方案", metadata={"aliases": ["模具"]})
             living.set_visibility("proj:glass_mold", "group_ok")
-            ScratchpadManager(conn).append_log("day", "user", "proj:glass_mold 定案:飞桨切片", phase_hint="approval")
+            ScratchpadManager(conn).append_log("day", "user", "proj:glass_mold 定案:飞桨切片", phase_hint="approval", source_scope="dm")
             report = DreamConsolidator(conn, archive_dir=os.path.join(d, "cold")).run_consolidation()
             assert "proj:glass_mold" in report["updated_states"]
             state = living.get_state("proj:glass_mold")

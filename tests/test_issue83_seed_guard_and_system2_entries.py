@@ -180,7 +180,7 @@ def test_without_system2_all_entry_points_run_rule_folding_without_errors():
     with tempfile.TemporaryDirectory() as d, _env(CORTEX_LLM_URL=None, CORTEX_LLM_KEY=None, CORTEX_REASONING_MODEL=None, CORTEX_DAY_JUDGE="apply"):
         db = os.path.join(d, "p.db")
         conn = init_db(db)
-        ScratchpadManager(conn).append_log("s", "user", "proj:alpha 定案:方案甲", phase_hint="approval")
+        ScratchpadManager(conn).append_log("s", "user", "proj:alpha 定案:方案甲", phase_hint="approval", source_scope="dm")
         conn.close()
 
         with TestClient(create_app(db, os.path.join(d, "cold"))) as tc:
@@ -193,7 +193,7 @@ def test_without_system2_all_entry_points_run_rule_folding_without_errors():
 
         conn = init_db(db)
         try:
-            ScratchpadManager(conn).append_log("s", "user", "proj:beta 定案:方案乙", phase_hint="approval")
+            ScratchpadManager(conn).append_log("s", "user", "proj:beta 定案:方案乙", phase_hint="approval", source_scope="dm")
         finally:
             conn.close()
         assert _mcp_client(db) is None
@@ -218,7 +218,7 @@ def test_mcp_consolidate_uses_the_injected_system2_and_http_behaviour_is_unchang
     with tempfile.TemporaryDirectory() as d, _env(CORTEX_DAY_JUDGE="apply"):
         conn = init_db(os.path.join(d, "m.db"))
         try:
-            ScratchpadManager(conn).append_log("s", "user", "proj:gamma 定案:原始措辞", phase_hint="approval")
+            ScratchpadManager(conn).append_log("s", "user", "proj:gamma 定案:原始措辞", phase_hint="approval", source_scope="dm")
             llm = _RecordingLLM()
             report = BaizeTools(conn, llm_client=llm).consolidate_sleep({"archive_dir": os.path.join(d, "cold")})
             assert llm.calls >= 1 and report["updated_states"] == ["proj:gamma"]
@@ -229,7 +229,7 @@ def test_mcp_consolidate_uses_the_injected_system2_and_http_behaviour_is_unchang
     with tempfile.TemporaryDirectory() as d, _env(CORTEX_DAY_JUDGE="apply", CORTEX_LLM_URL=None, CORTEX_LLM_KEY=None):
         with TestClient(_app(d)) as tc:
             tc.post("/v1/scratchpad/log", json={
-                "session_id": "s", "role": "user", "raw_text": "proj:delta 定案:原始措辞", "phase_hint": "approval"})
+                "session_id": "s", "role": "user", "raw_text": "proj:delta 定案:原始措辞", "phase_hint": "approval", "scope": "dm"})
             report = tc.post("/v1/sleep/consolidate", json={}).json()
             assert report["status"] == "ok" and report["updated_states"] == ["proj:delta"]
             assert report["batch_judge"] == {"status": "disabled"}

@@ -31,6 +31,7 @@ from baize.core.scratchpad import (
     batch_judge_enabled,
 )
 from baize.core.temporal_graph import BiTemporalGraphManager, plan_node_id
+from baize.core.visibility import SCOPE_DM, SCOPE_GROUP
 from baize.intelligence.batch_judge import BatchJudgeRunner
 from baize.intelligence.phase_detector import llm_client_from_env
 from baize.storage.db import init_db, open_memory_copy
@@ -75,6 +76,23 @@ _CANDIDATE_DECISION_VERIFY_SYSTEM_PROMPT = (
     "定的是哪件事、归属哪个实体;未来计划、犹豫、试探、单纯附和闲聊一律否决。"
     '只输出 JSON:{"is_decision": true|false, "subject": "定的是哪件事或空串", "entity": "实体ID或空串"}。'
 )
+
+
+def _source_scope_skip_reason(log: Dict[str, Any]) -> Optional[str]:
+    scope = log.get("source_scope")
+    if scope == SCOPE_DM:
+        return None
+    return "source_scope_group" if scope == SCOPE_GROUP else "source_scope_unknown"
+
+
+def _source_scope_skip_item(log: Dict[str, Any], kind: str, reason: str) -> Dict[str, Any]:
+    return {
+        "id": log["id"],
+        "kind": kind,
+        "phase_hint": log.get("phase_hint"),
+        "source_scope": log.get("source_scope"),
+        "reason": reason,
+    }
 
 
 def _is_authoritative(log: Dict[str, Any]) -> bool:
@@ -406,13 +424,18 @@ class DreamConsolidator:
         phase_logs = snap.phase_logs
         explicit_logs = [log for log in phase_logs if log["phase_hint"] == EXPLICIT_HINT]
         candidate_logs = [log for log in phase_logs if log["phase_hint"] == CANDIDATE_HINT]
+        skipped_source_scope: List[Dict[str, Any]] = []
         # Issue #75:已软删除(expired_at)的定案/推翻行不再参与分析,否则软清理挡不住夜间折叠
         plans = self._analyze([
             log for log in phase_logs
             if log["phase_hint"] not in (EXPLICIT_HINT, CANDIDATE_HINT) and not log.get("expired_at")
-        ], snap)
-        skipped = self._merge_explicit(plans, explicit_logs, snap, routing)
-        candidates = self._merge_candidates(plans, candidate_logs, snap, routing)
+        ], snap, routing=routing, skipped_source_scope=skipped_source_scope)
+        skipped = self._merge_explicit(
+            plans, explicit_logs, snap, routing, skipped_source_scope=skipped_source_scope
+        )
+        candidates = self._merge_candidates(
+            plans, candidate_logs, snap, routing, skipped_source_scope=skipped_source_scope
+        )
         folded = [log for plan in plans for log in plan["logs"]]
         if not folded and not candidates["rejected"]:
             report = {
@@ -430,6 +453,7 @@ class DreamConsolidator:
         for change in report.get("skipped_changed", []):
             routing.defer(change["entity_id"], change["reason"])
         report["routing"] = routing.as_dict()
+        report["source_scope_skipped"] = skipped_source_scope
         report["resident_budget"] = self._resident_budget_step(dry_run, lock)
         report["memory_migration"] = self._migration_summary(lock)
         return report
@@ -651,7 +675,8 @@ class DreamConsolidator:
         return plan
 
     def _merge_explicit(
-        self, plans: List[Dict[str, Any]], logs: List[Dict[str, Any]], snap: _Snapshot, routing: _RoutingReport
+        self, plans: List[Dict[str, Any]], logs: List[Dict[str, Any]], snap: _Snapshot, routing: _RoutingReport,
+        *, skipped_source_scope: Optional[List[Dict[str, Any]]] = None,
     ) -> List[Dict[str, Any]]:
         skipped: List[Dict[str, Any]] = []
         by_entity = {plan["entity_id"]: plan for plan in plans}
@@ -659,6 +684,13 @@ class DreamConsolidator:
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
         for log in sorted(logs, key=lambda item: (item["created_at"], item["id"])):
+            scope_reason = _source_scope_skip_reason(log)
+            if scope_reason:
+                skipped.append({"id": log["id"], "kind": "source_scope", "reason": scope_reason})
+                if skipped_source_scope is not None:
+                    skipped_source_scope.append(_source_scope_skip_item(log, "explicit", scope_reason))
+                routing.add(log, "explicit", "pending", reason=scope_reason)
+                continue
             if log.get("expired_at"):
                 skipped.append({"id": log["id"], "kind": "superseded", "reason": "已被后续记录推翻(supersedes_id),不再固化"})
                 routing.add(log, "explicit", "superseded", reason="superseded")
@@ -708,20 +740,35 @@ class DreamConsolidator:
         return skipped
 
     def _merge_candidates(
-        self, plans: List[Dict[str, Any]], logs: List[Dict[str, Any]], snap: _Snapshot, routing: _RoutingReport
+        self, plans: List[Dict[str, Any]], logs: List[Dict[str, Any]], snap: _Snapshot, routing: _RoutingReport,
+        *, skipped_source_scope: Optional[List[Dict[str, Any]]] = None,
     ) -> Dict[str, Any]:
         """红线 1:candidate 经 System 2 二次核实——通过并入 facts,否决归档清退,不参与定案改写。"""
         report: Dict[str, Any] = {"verified": 0, "rejected": [], "skipped": []}
         if not logs:
             return report
+        eligible_logs = []
+        for log in logs:
+            scope_reason = _source_scope_skip_reason(log)
+            if scope_reason:
+                report["skipped"].append({"id": log["id"], "reason": scope_reason})
+                if skipped_source_scope is not None:
+                    skipped_source_scope.append(_source_scope_skip_item(log, "candidate", scope_reason))
+                routing.add(log, "candidate", "pending", reason=scope_reason)
+                continue
+            eligible_logs.append(log)
+        if not eligible_logs:
+            return report
         if self.llm_client is None:
-            report["skipped"] = [{"id": log["id"], "reason": "无 System 2 可核实,保留待下次"} for log in logs]
+            report["skipped"].extend(
+                {"id": log["id"], "reason": "无 System 2 可核实,保留待下次"} for log in eligible_logs
+            )
             return report
         by_entity = {plan["entity_id"]: plan for plan in plans}
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
-        for log in sorted(logs, key=lambda item: (item["created_at"], item["id"])):
+        for log in sorted(eligible_logs, key=lambda item: (item["created_at"], item["id"])):
             if log.get("expired_at"):
                 continue
             kind = CANDIDATE_DECISION if log.get("category") == CANDIDATE_DECISION else CANDIDATE_FACT
@@ -1039,10 +1086,20 @@ class DreamConsolidator:
                 self.living.rename_display(change["entity_id"], change["new_display_name"])
         return changes
 
-    def _analyze(self, phase_logs: List[Dict[str, Any]], snap: _Snapshot) -> List[Dict[str, Any]]:
+    def _analyze(
+        self, phase_logs: List[Dict[str, Any]], snap: _Snapshot, *, routing: Optional[_RoutingReport] = None,
+        skipped_source_scope: Optional[List[Dict[str, Any]]] = None,
+    ) -> List[Dict[str, Any]]:
         groups: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
         last_entity: Dict[str, str] = {}
         for log in phase_logs:
+            scope_reason = _source_scope_skip_reason(log)
+            if scope_reason:
+                if skipped_source_scope is not None:
+                    skipped_source_scope.append(_source_scope_skip_item(log, "phase", scope_reason))
+                if routing is not None:
+                    routing.add(log, "phase", "pending", reason=scope_reason)
+                continue
             entity = parse_anchor(log["raw_text"])
             if entity:
                 last_entity[log["session_id"]] = entity

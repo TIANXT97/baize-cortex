@@ -25,9 +25,9 @@ def _seed(conn):
 
     sp = ScratchpadManager(conn)
     for i in range(5):
-        sp.append_log("day", "user", f"排障碎屑 {i}")
-    sp.append_log("day", "user", "proj:glass_mold 旧方案 人肉拆图 推翻", phase_hint="rejection")
-    sp.append_log("day", "user", "proj:glass_mold 定案:飞桨切片", phase_hint="approval")
+        sp.append_log("day", "user", f"排障碎屑 {i}", source_scope="dm")
+    sp.append_log("day", "user", "proj:glass_mold 旧方案 人肉拆图 推翻", phase_hint="rejection", source_scope="dm")
+    sp.append_log("day", "user", "proj:glass_mold 定案:飞桨切片", phase_hint="approval", source_scope="dm")
     return sp
 
 
@@ -72,7 +72,7 @@ def test_consolidation_archives_losslessly_and_updates_state():
 def test_rule_fallback_without_llm_does_not_raise():
     with tempfile.TemporaryDirectory() as d:
         conn = init_db(os.path.join(d, "f.db"))
-        ScratchpadManager(conn).append_log("s", "user", "proj:x 只是讨论", phase_hint="exploration")
+        ScratchpadManager(conn).append_log("s", "user", "proj:x 只是讨论", phase_hint="exploration", source_scope="dm")
         report = DreamConsolidator(conn, archive_dir=os.path.join(d, "a")).run_consolidation()
         assert report["status"] == "ok"
         assert report["updated_states"] == []
@@ -96,7 +96,7 @@ def _run_sleep_endpoint_and_mcp_tool():
         with TestClient(app) as client:
             client.post("/v1/scratchpad/log", json={
                 "session_id": "s", "role": "user", "raw_text": "proj:api 定案:方案X",
-                "phase_hint": "approval",
+                "phase_hint": "approval", "scope": "dm",
             })
             dry = client.post("/v1/sleep/consolidate", json={"dry_run": True}).json()
             assert dry["status"] == "dry_run"

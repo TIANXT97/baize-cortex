@@ -30,6 +30,7 @@ EXTRA_COLUMNS: Dict[str, List[Tuple[str, str]]] = {
         ("judge_status", "TEXT"),
         ("retry_count", "INTEGER DEFAULT 0"),
         ("judge_source", "TEXT"),
+        ("source_scope", "TEXT CHECK (source_scope IN ('dm', 'group') OR source_scope IS NULL)"),
     ],
 }
 

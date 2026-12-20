@@ -19,7 +19,7 @@ def _app(d):
 
 
 def _add_http(tc, text, **extra):
-    resp = tc.post("/v1/cortex/add", json={"session_id": "s", "content": text, "category": "fact", "reason": "r", **extra})
+    resp = tc.post("/v1/cortex/add", json={"session_id": "s", "content": text, "category": "fact", "reason": "r", "scope": "dm", **extra})
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 
@@ -29,7 +29,7 @@ def _recall(tc, query, **extra):
 
 
 def _add(sp, text):
-    return sp.add_explicit("s", text, "fact", "r", idempotency_key("s", text), "default")
+    return sp.add_explicit("s", text, "fact", "r", idempotency_key("s", text), "default", source_scope="dm")
 
 
 def test_fact_is_visible_before_consolidation_as_provisional():

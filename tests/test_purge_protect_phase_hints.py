@@ -23,15 +23,15 @@ CUTOFF = "2026-10-01 00:00:00"
 def _seed(conn):
     sp = ScratchpadManager(conn)
     ids = {
-        "plain_user": sp.append_log("s", "user", "普通草稿"),
-        "plain_assistant": sp.append_log("s", "assistant", "助手草稿"),
-        "approval": sp.append_log("s", "user", "proj:keep 定案:方案甲", phase_hint="approval"),
-        "rejection": sp.append_log("s", "user", "proj:keep 推翻方案乙", phase_hint="rejection"),
+        "plain_user": sp.append_log("s", "user", "普通草稿", source_scope="dm"),
+        "plain_assistant": sp.append_log("s", "assistant", "助手草稿", source_scope="dm"),
+        "approval": sp.append_log("s", "user", "proj:keep 定案:方案甲", phase_hint="approval", source_scope="dm"),
+        "rejection": sp.append_log("s", "user", "proj:keep 推翻方案乙", phase_hint="rejection", source_scope="dm"),
     }
     text = "proj:keep 的显式事实"
-    ids["explicit"] = sp.add_explicit("s", text, "fact", "r", idempotency_key("s", text), "default")
+    ids["explicit"] = sp.add_explicit("s", text, "fact", "r", idempotency_key("s", text), "default", source_scope="dm")
     conn.execute("UPDATE scratchpad_log SET created_at = ?", (OLD,))
-    ids["recent"] = sp.append_log("s", "user", "最近草稿")
+    ids["recent"] = sp.append_log("s", "user", "最近草稿", source_scope="dm")
     conn.commit()
     return ids
 

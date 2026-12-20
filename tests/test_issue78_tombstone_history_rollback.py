@@ -55,7 +55,7 @@ def _card(tc, decision=REDIS, **extra):
 
 
 def _log(tc, text, hint="approval"):
-    resp = tc.post("/v1/scratchpad/log", json={"session_id": "s1", "role": "user", "raw_text": text, "phase_hint": hint})
+    resp = tc.post("/v1/scratchpad/log", json={"session_id": "s1", "role": "user", "raw_text": text, "phase_hint": hint, "scope": "dm"})
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 
@@ -335,7 +335,7 @@ def test_dry_run_survives_a_failing_analysis_without_leaving_a_transaction():
     with tempfile.TemporaryDirectory() as d, _env(CORTEX_DAY_JUDGE="apply"):
         conn = init_db(os.path.join(d, "t.db"))
         try:
-            ScratchpadManager(conn).append_log("s", "user", f"{ENTITY} 定案:方案甲", phase_hint="approval")
+            ScratchpadManager(conn).append_log("s", "user", f"{ENTITY} 定案:方案甲", phase_hint="approval", source_scope="dm")
             before = _dump(conn)
             consolidator = DreamConsolidator(conn, archive_dir=os.path.join(d, "cold"))
 

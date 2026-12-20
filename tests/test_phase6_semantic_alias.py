@@ -27,7 +27,7 @@ def test_alias_line_folds_into_metadata_and_strips_colon():
         try:
             ScratchpadManager(conn).append_log(
                 "s", "user", "proj:feishu_streaming alias:流式卡片,飞书卡片,卡片 定案::transport 固定为 edit",
-                phase_hint="approval",
+                phase_hint="approval", source_scope="dm",
             )
             report = DreamConsolidator(conn, archive_dir=os.path.join(d, "arc")).run_consolidation()
             assert report["updated_states"] == ["proj:feishu_streaming"]
@@ -47,7 +47,7 @@ def test_llm_extracts_display_name_and_aliases_and_keeps_existing():
             living.update_decision("proj:feishu_streaming", "proj:feishu_streaming", "旧",
                                    metadata={"aliases": ["老别名"]})
             ScratchpadManager(conn).append_log(
-                "s", "user", "proj:feishu_streaming 定案:transport 固定为 edit", phase_hint="approval",
+                "s", "user", "proj:feishu_streaming 定案:transport 固定为 edit", phase_hint="approval", source_scope="dm",
             )
             DreamConsolidator(conn, archive_dir=os.path.join(d, "arc"), llm_client=_FakeLLM()).run_consolidation()
 
@@ -65,7 +65,7 @@ def test_natural_language_recall_hits_alias_directly():
         try:
             ScratchpadManager(conn).append_log(
                 "s", "user", "proj:feishu_streaming alias:流式卡片,飞书卡片 定案:transport 固定为 edit",
-                phase_hint="approval",
+                phase_hint="approval", source_scope="dm",
             )
             DreamConsolidator(conn, archive_dir=os.path.join(d, "arc")).run_consolidation()
 
@@ -97,7 +97,7 @@ def test_generic_words_are_blacklisted_from_alias_library():
             living = LivingStateManager(conn)
             living.update_decision("proj:x", "X", "旧定案", metadata={"aliases": ["记忆", "老别名"]})
             ScratchpadManager(conn).append_log(
-                "s", "user", "proj:x alias:方案,模具知识库 定案:新定案", phase_hint="approval",
+                "s", "user", "proj:x alias:方案,模具知识库 定案:新定案", phase_hint="approval", source_scope="dm",
             )
             DreamConsolidator(conn, archive_dir=os.path.join(d, "arc")).run_consolidation()
             state = living.get_state("proj:x")

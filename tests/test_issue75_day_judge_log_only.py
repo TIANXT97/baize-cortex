@@ -40,7 +40,7 @@ def _app(d):
 
 def _post(tc, text, hint=None, role="user", session="s1", **extra):
     resp = tc.post("/v1/scratchpad/log", json={
-        "session_id": session, "role": role, "raw_text": text, "phase_hint": hint, **extra})
+        "session_id": session, "role": role, "raw_text": text, "phase_hint": hint, "scope": "dm", **extra})
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 
@@ -276,7 +276,7 @@ def test_expire_rows_leaves_manager_usable_for_scripts():
         conn = init_db(os.path.join(d, "s.db"))
         try:
             sp = ScratchpadManager(conn)
-            row_id = sp.append_log("s", "user", "一条普通的话 用来测试")
+            row_id = sp.append_log("s", "user", "一条普通的话 用来测试", source_scope="dm")
             assert sp.expire_rows([], [], dry_run=False)["matched"] == 0
             assert sp.expire_rows([row_id], [])["expired"] == 0
             assert sp.expire_rows([row_id], [], dry_run=False)["expired"] == 1

@@ -37,14 +37,14 @@ def _app(d):
 
 def _decide(tc, entity, plan):
     resp = tc.post("/v1/scratchpad/log", json={
-        "session_id": "s1", "role": "user", "raw_text": f"{entity} 定案:{plan}", "phase_hint": "approval"})
+        "session_id": "s1", "role": "user", "raw_text": f"{entity} 定案:{plan}", "phase_hint": "approval", "scope": "dm"})
     assert resp.status_code == 200, resp.text
     report = tc.post("/v1/sleep/consolidate", json={}).json()
     assert entity in report["updated_states"], report
 
 
 def _fact(tc, text):
-    resp = tc.post("/v1/cortex/add", json={"session_id": "s1", "content": text, "category": "fact", "reason": "r"})
+    resp = tc.post("/v1/cortex/add", json={"session_id": "s1", "content": text, "category": "fact", "reason": "r", "scope": "dm"})
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 
