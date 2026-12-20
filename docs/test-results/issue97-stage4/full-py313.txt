@@ -1,0 +1,44 @@
+.................................................................F...... [ 14%]
+........................................................................ [ 29%]
+.......ss............................................................... [ 44%]
+........................................................................ [ 59%]
+...........................................s............................ [ 74%]
+........................................................................ [ 89%]
+....................................................                     [100%]
+=================================== FAILURES ===================================
+____________ test_cortex_written_file_does_not_trigger_hermes_drift ____________
+
+    def test_cortex_written_file_does_not_trigger_hermes_drift():
+        if not hermes_available():
+            print("  (未找到 Hermes 安装,跳过 _detect_external_drift 验证)")
+            return
+        entries = [know_entry(i, 240) for i in range(1, 8)]
+        with workspace(memory=entries) as ws:
+            os.environ["CORTEX_MEMORY_MIGRATION"] = "apply"
+            report = ws.migrator(FakeLLM()).run_file("MEMORY.md", "drift")
+            assert report["status"] == "done" and ws.read("MEMORY.md") != "\n§\n".join(entries)
+            env = {**os.environ, "HERMES_HOME": ws.home, "PYTHONDONTWRITEBYTECODE": "1"}
+            out = subprocess.run(
+                [HERMES_PY, WORKER, AGENT_DIR, "drift", str(LIMIT_MEMORY), str(LIMIT_USER)],
+                capture_output=True, text=True, env=env, timeout=60,
+            )
+>           assert out.returncode == 0, out.stderr[-500:]
+E           AssertionError: Traceback (most recent call last):
+E               File "/data/baize-cortex/tests/_hermes_store_worker.py", line 41, in <module>
+E                 drift = store._detect_external_drift("memory", raw)
+E                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E             AttributeError: 'MemoryStore' object has no attribute '_detect_external_drift'
+E             
+E           assert 1 == 0
+E            +  where 1 = CompletedProcess(args=['/usr/local/lib/hermes-agent/venv/bin/python', '/data/baize-cortex/tests/_hermes_store_worker.p...   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^\nAttributeError: \'MemoryStore\' object has no attribute \'_detect_external_drift\'\n').returncode
+
+tests/test_issue105_pr2_hermes_lock.py:171: AssertionError
+=============================== warnings summary ===============================
+.venv/lib/python3.13/site-packages/fastapi/testclient.py:1
+  /data/baize-cortex/.venv/lib/python3.13/site-packages/fastapi/testclient.py:1: StarletteDeprecationWarning: Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead.
+    from starlette.testclient import TestClient as TestClient  # noqa
+
+-- Docs: https://docs.pytest.org/en/stable/how-to/capture-warnings.html
+=========================== short test summary info ============================
+FAILED tests/test_issue105_pr2_hermes_lock.py::test_cortex_written_file_does_not_trigger_hermes_drift
+1 failed, 480 passed, 3 skipped, 1 warning in 22.73s

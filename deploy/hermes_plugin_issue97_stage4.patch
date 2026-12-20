@@ -1,0 +1,14 @@
+--- a/plugins/cortex/__init__.py
++++ b/plugins/cortex/__init__.py
+@@ -231 +231,10 @@
+-        return self._client.resident_block(self._session_id or "") if self._client else ""
++        if not self._client:
++            return ""
++        blocks = []
++        resident = self._client.resident_block(self._session_id or "")
++        if resident:
++            blocks.append(resident)
++        directory = self._client.project_card_directory(self._session_id or "")
++        if directory:
++            blocks.append(f"可用项目卡锚点\n{directory}")
++        return "\n".join(blocks)

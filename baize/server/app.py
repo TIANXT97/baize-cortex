@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictInt
 
 from baize.core.consolidator import DreamConsolidator, RelocateError, _anchor_names, _merge_facts
+from baize.core.card_directory import build_directory
 from baize.core.fact_router import anchor_map_of, leading_anchor_name, resolve_anchor
 from baize.client.plugin import MIRROR_ORIGIN, WRITE_FAILED_ORIGIN
 from baize.core.living_state import LivingStateManager
@@ -479,6 +480,13 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
         authenticate(request)
         with lock:
             return app.state.living.list_active_states()
+
+    @app.get("/v1/living-states/directory")
+    def living_state_directory(request: Request, scope: Optional[str] = None):
+        """Return only safe anchor metadata for active project cards."""
+        authenticate(request)
+        with lock:
+            return build_directory(app.state.living.list_active_states(), scope)
 
     @app.get("/v1/living-state/{entity_id}")
     def get_living_state(entity_id: str, request: Request):
