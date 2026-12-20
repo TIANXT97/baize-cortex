@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from baize.client.injection_budget import InjectionLine, budget_injection_lines, configured_injection_max_chars
 from baize.client.outbox import Outbox
 from baize.client.recall import extract_memories
+from baize.core.card_directory import DIRECTORY_MAX_CHARS, is_reserved_entity, render_directory
 from baize.core.normalization import idempotency_key, normalize_content
 from baize.core.scratchpad import CANDIDATE_DECISION, CANDIDATE_FACT, CANDIDATE_HINT
 from baize.core.resident import SCOPE_GROUP_OK, TITLE as RESIDENT_TITLE, find_group_unsafe
@@ -43,6 +44,7 @@ _MAX_TRACKED_SESSIONS = 1024
 # Issue #105:常驻层在会话开头取一次,慢了宁可不注入也不拖住开场
 RESIDENT_TIMEOUT = 2.0
 _MAX_RESIDENT_CACHE = 64
+_MAX_DIRECTORY_CACHE = 64
 
 Transport = Callable[[str, Dict[str, Any], Dict[str, str], float], Tuple[int, Dict[str, Any], Dict[str, str]]]
 
@@ -214,6 +216,7 @@ class CortexClient:
         self._resident_url = base_url.rstrip("/") + "/v1/resident"
         self._get_transport = get_transport or urllib_get
         self._resident_cache: Dict[Tuple[str, str], str] = {}
+        self._directory_cache: Dict[Tuple[str, str], str] = {}
         self._failed_seen: Dict[Tuple[str, str], bool] = {}
         self._log_url = base_url.rstrip("/") + "/v1/scratchpad/log"
         self._detector = phase_detector or PhaseDetector.from_env()
@@ -323,6 +326,41 @@ class CortexClient:
         except Exception as exc:
             log.warning("resident_block 失败,本会话不注入常驻规则: %s", exc)
             return ""
+
+    def project_card_directory(self, session_id: str = "", timeout: float = RESIDENT_TIMEOUT) -> str:
+        """Return a bounded, scope-filtered anchor directory; failures are cached as empty."""
+        sid = session_id or self._session_id
+        scope = scope_from_chat_type(self._scopes.chat_type(sid))
+        cache_key = (sid, scope)
+        if cache_key in self._directory_cache:
+            return self._directory_cache[cache_key]
+        text = ""
+        try:
+            base_url = self._url.rsplit("/v1/", 1)[0]
+            status, body, _ = self._get_transport(
+                f"{base_url}/v1/living-states/directory?scope={scope}",
+                self._headers(), timeout,
+            )
+            if 200 <= status < 300 and isinstance(body, dict) and body.get("scope") == scope:
+                cards = body.get("cards")
+                if isinstance(cards, list):
+                    safe_cards = []
+                    for card in cards:
+                        if not isinstance(card, dict) or not isinstance(card.get("entity_id"), str):
+                            continue
+                        if scope != SCOPE_DM and card.get("visibility") != SCOPE_GROUP_OK:
+                            continue
+                        if not card["entity_id"].startswith("proj:") or is_reserved_entity(card["entity_id"]):
+                            continue
+                        safe_cards.append(card)
+                    text = render_directory(safe_cards, body.get("omitted", 0), DIRECTORY_MAX_CHARS)
+        except Exception as exc:
+            log.warning("project_card_directory 失败,本会话不注入目录: %s", exc)
+            text = ""
+        while len(self._directory_cache) >= _MAX_DIRECTORY_CACHE:
+            self._directory_cache.pop(next(iter(self._directory_cache)))
+        self._directory_cache[cache_key] = text
+        return text
 
     def prefetch(self, query: str, top_k: int = 5, *, session_id: str = "", as_text: bool = False) -> Any:
         """Recall relevant memories via /v1/recall,按会话范围(dm / group)过滤。
