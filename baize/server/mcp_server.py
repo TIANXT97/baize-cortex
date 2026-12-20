@@ -55,6 +55,7 @@ class BaizeTools:
             args.get("superseded_plan"),
             args.get("killed_reason"),
             source="mcp:update_decision",
+            mode=args.get("mode", "replace"),
         )
 
     def scratchpad_log(self, args: Dict[str, Any]):
@@ -94,7 +95,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
         "handler": BaizeTools.list_active_states,
     },
     "baize_update_decision": {
-        "description": "更新定案,被取代的方案自动堆叠进墓碑区",
+        "description": "更新定案。mode=replace 用于新决定取代旧决定并保留墓碑；mode=append 用于补充说明并保留原文，不生成墓碑。缺省为 replace。",
         "inputSchema": _schema(
             {
                 "entity_id": _STR,
@@ -102,6 +103,7 @@ TOOLS: Dict[str, Dict[str, Any]] = {
                 "new_decision": _STR,
                 "superseded_plan": _STR,
                 "killed_reason": _STR,
+                "mode": {"type": "string", "enum": ["replace", "append"]},
             },
             ["entity_id", "display_name", "new_decision"],
         ),
