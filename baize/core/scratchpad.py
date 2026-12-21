@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 EXPLICIT_HINT = "explicit_addition"
 CANDIDATE_HINT = "candidate"
+DEFAULT_PURGE_RETENTION_DAYS = 30
 # Issue #56 P1-3:candidate 行的 category 记来源类型;历史 NULL 按 fact 处理(与 PR #54 行为一致)
 # 与 cortex_add 写入的 category(fact/preference/rule/lesson)共用同列,二者靠 phase_hint 区分,勿混用
 CANDIDATE_FACT = "fact"
@@ -338,8 +339,10 @@ class ScratchpadManager:
     ) -> List[Dict[str, Any]]:
         where, params = _purge_filter(before_id, role, before_date)
         if not include_pending_phase:
-            # Issue #44 PR4:待批量判(pending)的行同样豁免——未判完被删等于记忆丢失;failed 不豁免(有冷归档)
-            where += " AND phase_hint IS NULL AND COALESCE(judge_status, '') <> 'pending'"
+            where += (
+                " AND (source_scope IS NULL OR source_scope <> 'dm' "
+                "OR (phase_hint IS NULL AND COALESCE(judge_status, '') <> 'pending'))"
+            )
         rows = self.conn.execute(
             f"""
             SELECT id, session_id, role, raw_text, phase_hint, noul_score, created_at, category, reason, source_scope
@@ -360,7 +363,7 @@ class ScratchpadManager:
         where, params = _purge_filter(before_id, role, before_date)
         return self.conn.execute(
             f"SELECT COUNT(*) FROM scratchpad_log WHERE {where} "
-            f"AND (phase_hint IS NOT NULL OR judge_status = 'pending')",
+            f"AND source_scope = 'dm' AND (phase_hint IS NOT NULL OR judge_status = 'pending')",
             params,
         ).fetchone()[0]
 

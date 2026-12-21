@@ -10,6 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import List, Optional
 
 from baize.core.consolidator import DreamConsolidator
+from baize.core.scratchpad import DEFAULT_PURGE_RETENTION_DAYS
 from baize.core.scratchpad import TIMESTAMP_FORMAT
 from baize.storage.db import init_db
 
@@ -33,12 +34,12 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="白泽·Cortex 草稿流冷归档(默认 dry-run)")
     parser.add_argument("--db", default="baize.db")
     parser.add_argument("--archive-dir", default="cold_archive")
-    parser.add_argument("--days", type=_non_negative_int, default=30)
+    parser.add_argument("--days", type=_non_negative_int, default=DEFAULT_PURGE_RETENTION_DAYS)
     parser.add_argument("--role", default=None)
     parser.add_argument(
         "--include-pending-phase",
         action="store_true",
-        help="连同 phase_hint 非空的待固化记录(approval / explicit_addition 等)一并归档,默认豁免",
+        help="显式放行 DM 来源的 phase/pending 待固化记录,默认豁免",
     )
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="只列出将被归档的记录(默认)")
@@ -53,8 +54,8 @@ def main(argv: Optional[List[str]] = None) -> int:
         report = DreamConsolidator(conn, archive_dir=args.archive_dir).purge_scratchpad(
             role=args.role,
             dry_run=not args.execute,
-            before_date=cutoff_from_days(args.days),
             include_pending_phase=args.include_pending_phase,
+            retention_days=args.days,
         )
     finally:
         conn.close()

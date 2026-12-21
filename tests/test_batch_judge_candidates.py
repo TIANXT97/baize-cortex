@@ -371,7 +371,9 @@ def test_purge_protects_pending_and_backfill_requires_window():
                 pending = ScratchpadManager(conn).append_log("s", "user", "待判文本", source_scope="dm")
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
-            dry = consolidator.purge_scratchpad(role="user", dry_run=True)
+            dry = consolidator.purge_scratchpad(
+                role="user", dry_run=True, before_date="9999-12-31 23:59:59"
+            )
             assert dry["matched"] == 0 and dry["protected_pending"] == 1
 
             # 模拟历史双 NULL 行(管线开启前写入的存量),回填只针对这类行
@@ -393,9 +395,11 @@ def test_purge_protects_pending_and_backfill_requires_window():
             assert queued["queued"] == len(listing["ids"])
             statuses = dict(conn.execute("SELECT id, judge_status FROM scratchpad_log").fetchall())
             assert statuses[pending] == "pending" and set(statuses.values()) == {"pending"}
-            # 回填后 purge 豁免随之扩大
-            dry2 = consolidator.purge_scratchpad(role="user", dry_run=True)
-            assert dry2["matched"] == 0 and dry2["protected_pending"] == 2
+            # DM pending 继续豁免；未知来源 pending 按来源隔离策略进入清理清单
+            dry2 = consolidator.purge_scratchpad(
+                role="user", dry_run=True, before_date="9999-12-31 23:59:59"
+            )
+            assert dry2["matched"] == 1 and dry2["protected_pending"] == 1
         finally:
             conn.close()
 

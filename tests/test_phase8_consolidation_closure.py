@@ -68,13 +68,17 @@ def test_backfill_and_purge_endpoints():
             client.post("/v1/scratchpad/log", json={"session_id": "p", "role": "assistant", "raw_text": "保留"})
             assert not glob.glob(os.path.join(archive, "purged_*.jsonl.gz"))
 
-            preview = client.post("/v1/admin/purge-scratchpad", json={"role": "user", "dry_run": True}).json()
+            preview = client.post("/v1/admin/purge-scratchpad", json={
+                "role": "user", "before_date": "9999-12-31 23:59:59", "dry_run": True,
+            }).json()
             assert preview["matched"] == 3
             assert len(preview["sample"]) == 3
             assert preview["purged"] == 0
             assert not glob.glob(os.path.join(archive, "purged_*.jsonl.gz"))
 
-            real = client.post("/v1/admin/purge-scratchpad", json={"role": "user", "dry_run": False}).json()
+            real = client.post("/v1/admin/purge-scratchpad", json={
+                "role": "user", "before_date": "9999-12-31 23:59:59", "dry_run": False,
+            }).json()
             assert real["purged"] == 3
             files = glob.glob(os.path.join(archive, "purged_*.jsonl.gz"))
             assert len(files) == 1
@@ -82,7 +86,7 @@ def test_backfill_and_purge_endpoints():
                 rows = [json.loads(line)["raw_text"] for line in fh if line.strip()]
             assert rows == ["碎屑0", "碎屑1", "碎屑2"]
             remaining = client.post("/v1/admin/purge-scratchpad", json={"dry_run": True}).json()
-            assert remaining["matched"] == 1
+            assert remaining["matched"] == 0
 
 
 if __name__ == "__main__":

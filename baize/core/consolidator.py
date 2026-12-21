@@ -16,7 +16,7 @@ import threading
 import time
 from collections import defaultdict
 from contextlib import nullcontext
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from baize.core.fact_router import (
@@ -27,7 +27,8 @@ from baize.core.living_state import LivingStateManager
 from baize.core.memory_migrator import current_mode, summarize_day
 from baize.core.resident_compactor import compact_resident
 from baize.core.scratchpad import (
-    CANDIDATE_DECISION, CANDIDATE_FACT, CANDIDATE_HINT, EXPLICIT_HINT, ScratchpadManager,
+    CANDIDATE_DECISION, CANDIDATE_FACT, CANDIDATE_HINT, DEFAULT_PURGE_RETENTION_DAYS, EXPLICIT_HINT,
+    ScratchpadManager,
     batch_judge_enabled,
 )
 from baize.core.temporal_graph import BiTemporalGraphManager, plan_node_id
@@ -1034,17 +1035,41 @@ class DreamConsolidator:
         dry_run: bool = True,
         before_date: Optional[str] = None,
         include_pending_phase: bool = False,
+        retention_days: Optional[int] = None,
     ) -> Dict[str, Any]:
-        rows = self.scratchpad.find_for_purge(before_id, role, before_date, include_pending_phase)
+        if retention_days is not None and retention_days < 0:
+            raise ValueError("retention_days 不能小于 0")
+        if before_date is not None:
+            cutoff = before_date
+            cutoff_source = "explicit"
+            effective_retention_days = retention_days
+        else:
+            effective_retention_days = (
+                DEFAULT_PURGE_RETENTION_DAYS if retention_days is None else retention_days
+            )
+            cutoff = (
+                datetime.now(timezone.utc) - timedelta(days=effective_retention_days)
+            ).strftime(_TIME_FORMAT)
+            cutoff_source = "default_retention" if retention_days is None else "retention_days"
+        rows = self.scratchpad.find_for_purge(before_id, role, cutoff, include_pending_phase)
         protected = 0 if include_pending_phase else self.scratchpad.count_pending_for_purge(
-            before_id, role, before_date
+            before_id, role, cutoff
         )
         ids = [r["id"] for r in rows]
+        matched_by_source_scope = {
+            "dm": sum(row.get("source_scope") == "dm" for row in rows),
+            "group": sum(row.get("source_scope") == "group" for row in rows),
+            "unknown": sum(row.get("source_scope") is None for row in rows),
+        }
         report: Dict[str, Any] = {
             "dry_run": dry_run,
+            "before_date": cutoff,
+            "retention_days": effective_retention_days,
+            "cutoff_source": cutoff_source,
             "include_pending_phase": include_pending_phase,
             "protected_pending": protected,
             "matched": len(rows),
+            "matched_by_source_scope": matched_by_source_scope,
             "ids": ids,
             "sample": [
                 {"id": r["id"], "role": r["role"], "raw_text": r["raw_text"][:60]} for r in rows[:10]
