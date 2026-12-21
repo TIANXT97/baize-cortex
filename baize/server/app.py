@@ -3,6 +3,7 @@
 启动: uvicorn baize.server.app:create_app --factory
 """
 import hmac
+import logging
 import os
 import sqlite3
 import threading
@@ -10,7 +11,7 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictInt
 
@@ -48,6 +49,7 @@ MAX_REASON = 500
 DEFAULT_AGENT = "default"
 MAX_EXPIRE_IDS = 200
 MAX_EXPIRE_SESSIONS = 50
+logger = logging.getLogger(__name__)
 
 
 def _load_agent_tokens() -> Dict[str, str]:
@@ -233,6 +235,12 @@ class JudgeBackfillIn(BaseModel):
     after_date: Optional[str] = None
     before_date: Optional[str] = None
     limit: int = 500
+    dry_run: bool = True
+
+
+class ScratchpadScopeBackfillIn(BaseModel):
+    ids: List[StrictInt]
+    scope: Literal["dm"]
     dry_run: bool = True
 
 
@@ -675,6 +683,205 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 )
             except ValueError as exc:
                 raise HTTPException(status_code=422, detail=str(exc))
+
+    @app.get("/v1/admin/scratchpad/scope-stats")
+    def admin_scratchpad_scope_stats(request: Request):
+        authenticate(request)
+        with lock:
+            rows = app.state.conn.execute(
+                """
+                SELECT source_scope,
+                       CASE
+                           WHEN phase_hint IS NULL THEN NULL
+                           WHEN phase_hint IN ('approval', 'explicit_addition', 'candidate') THEN phase_hint
+                           ELSE 'other'
+                       END AS phase_bucket,
+                       CASE
+                           WHEN CAST(julianday('now') - julianday(created_at) AS INTEGER) <= 7 THEN 'le_7_days'
+                           WHEN CAST(julianday('now') - julianday(created_at) AS INTEGER) <= 30 THEN '8_30_days'
+                           ELSE 'over_30_days'
+                       END AS age_bucket,
+                       COUNT(*) AS row_count
+                FROM scratchpad_log
+                GROUP BY source_scope, phase_bucket, age_bucket
+                """
+            ).fetchall()
+            totals = app.state.conn.execute(
+                """
+                SELECT COUNT(*) AS total_count,
+                       COALESCE(SUM(CASE
+                           WHEN source_scope = 'dm' AND NULLIF(TRIM(phase_hint), '') IS NOT NULL THEN 1
+                           ELSE 0
+                       END), 0) AS promotable_count,
+                       COALESCE(SUM(CASE
+                           WHEN (source_scope IS NULL OR source_scope = 'group')
+                                AND NULLIF(TRIM(phase_hint), '') IS NOT NULL THEN 1
+                           ELSE 0
+                       END), 0) AS isolated_count
+                FROM scratchpad_log
+                """
+            ).fetchone()
+
+        counts = {
+            (scope, phase, age): count
+            for scope, phase, age, count in rows
+        }
+        scopes = ("dm", "group", None)
+        phases = (None, "approval", "explicit_addition", "candidate", "other")
+        ages = ("le_7_days", "8_30_days", "over_30_days")
+        buckets = [
+            {
+                "source_scope": scope,
+                "phase_hint": phase,
+                "age_bucket": age,
+                "count": counts.get((scope, phase, age), 0),
+            }
+            for scope in scopes
+            for phase in phases
+            for age in ages
+        ]
+        return {
+            "total_count": totals[0],
+            "promotable_count": totals[1],
+            "isolated_count": totals[2],
+            "isolated_definition": "group 或未知来源且 phase_hint 非空的行",
+            "buckets": buckets,
+        }
+
+    @app.get("/v1/admin/scratchpad/scope-review")
+    def admin_scratchpad_scope_review(
+        request: Request,
+        limit: int = Query(default=100, ge=1, le=500),
+        offset: int = Query(default=0, ge=0),
+    ):
+        authenticate(request)
+        with lock:
+            total = app.state.conn.execute(
+                "SELECT COUNT(*) FROM scratchpad_log "
+                "WHERE source_scope IS NULL AND phase_hint IS NOT NULL"
+            ).fetchone()[0]
+            rows = app.state.conn.execute(
+                """
+                SELECT id, created_at, phase_hint, category, reason, substr(raw_text, 1, 200)
+                FROM scratchpad_log
+                WHERE source_scope IS NULL AND phase_hint IS NOT NULL
+                ORDER BY id ASC
+                LIMIT ? OFFSET ?
+                """,
+                (limit, offset),
+            ).fetchall()
+        return {
+            "total_count": total,
+            "limit": limit,
+            "offset": offset,
+            "items": [
+                {
+                    "id": row[0],
+                    "created_at": row[1],
+                    "phase_hint": row[2],
+                    "category": row[3],
+                    "reason": row[4],
+                    "preview": row[5],
+                }
+                for row in rows
+            ],
+        }
+
+    @app.post("/v1/admin/scratchpad/scope-backfill")
+    def admin_scratchpad_scope_backfill(body: ScratchpadScopeBackfillIn, request: Request):
+        agent_id = authenticate(request)
+        if not body.ids:
+            raise HTTPException(status_code=422, detail="ids 不能为空")
+        if len(body.ids) > 500:
+            raise HTTPException(status_code=422, detail="ids 最多 500 条")
+        if any(row_id <= 0 for row_id in body.ids):
+            raise HTTPException(status_code=422, detail="ids 必须是正整数")
+
+        def check_row(row_id: int, row, status: str) -> Dict[str, Any]:
+            if row is None:
+                return {"id": row_id, "status": "rejected", "reason": "not_found"}
+            source_scope, phase_hint, raw_text = row
+            if source_scope is not None:
+                return {
+                    "id": row_id,
+                    "status": "rejected",
+                    "reason": f"source_scope_already_{source_scope}",
+                }
+            if phase_hint is None or not str(phase_hint).strip():
+                return {"id": row_id, "status": "rejected", "reason": "phase_hint_empty"}
+            return {
+                "id": row_id,
+                "status": status,
+                "phase_hint": phase_hint,
+                "preview_length": min(len(raw_text or ""), 200),
+            }
+
+        results = []
+        seen = set()
+        updated_count = 0
+        with lock:
+            conn = app.state.conn
+            if body.dry_run:
+                for row_id in body.ids:
+                    if row_id in seen:
+                        results.append({"id": row_id, "status": "rejected", "reason": "duplicate_id"})
+                        continue
+                    seen.add(row_id)
+                    row = conn.execute(
+                        "SELECT source_scope, phase_hint, raw_text FROM scratchpad_log WHERE id = ?",
+                        (row_id,),
+                    ).fetchone()
+                    results.append(check_row(row_id, row, "would_update"))
+            else:
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    for row_id in body.ids:
+                        if row_id in seen:
+                            results.append({"id": row_id, "status": "rejected", "reason": "duplicate_id"})
+                            continue
+                        seen.add(row_id)
+                        row = conn.execute(
+                            "SELECT source_scope, phase_hint, raw_text FROM scratchpad_log WHERE id = ?",
+                            (row_id,),
+                        ).fetchone()
+                        result = check_row(row_id, row, "updated")
+                        if result["status"] == "updated":
+                            cursor = conn.execute(
+                                "UPDATE scratchpad_log SET source_scope = 'dm' "
+                                "WHERE id = ? AND source_scope IS NULL "
+                                "AND phase_hint IS NOT NULL AND TRIM(phase_hint) <> ''",
+                                (row_id,),
+                            )
+                            if cursor.rowcount != 1:
+                                result = {
+                                    "id": row_id,
+                                    "status": "rejected",
+                                    "reason": "row_changed",
+                                }
+                            else:
+                                updated_count += 1
+                        results.append(result)
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+
+        if not body.dry_run:
+            logger.info(
+                "scratchpad_scope_backfill actor=%s at=%s requested=%d updated=%d",
+                agent_id,
+                datetime.now(timezone.utc).isoformat(),
+                len(body.ids),
+                updated_count,
+            )
+        eligible_statuses = {"would_update", "updated"}
+        return {
+            "dry_run": body.dry_run,
+            "requested_count": len(body.ids),
+            "eligible_count": sum(result["status"] in eligible_statuses for result in results),
+            "updated_count": updated_count,
+            "results": results,
+        }
 
     @app.post("/v1/admin/living-state/visibility")
     def admin_set_visibility(body: VisibilityIn, request: Request):

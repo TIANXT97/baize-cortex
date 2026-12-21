@@ -37,6 +37,9 @@ def _requests():
             "entity_id": "proj:x", "visibility": "private", "dry_run": True,
         }),
         ("post", "/v1/admin/expire-scratchpad", {"ids": [1], "dry_run": True}),
+        ("get", "/v1/admin/scratchpad/scope-stats", None),
+        ("get", "/v1/admin/scratchpad/scope-review", None),
+        ("post", "/v1/admin/scratchpad/scope-backfill", {"ids": [1], "scope": "dm"}),
         ("get", "/v1/living-state/proj:x/history", None),
         ("post", "/v1/admin/living-state/rollback", {"entity_id": "proj:x", "dry_run": True}),
         ("post", "/v1/admin/living-state/tombstones", {
