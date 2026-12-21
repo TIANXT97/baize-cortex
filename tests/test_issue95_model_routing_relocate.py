@@ -93,7 +93,7 @@ def _env(d, name="a.db", llm_client=None):
 
 
 def _add(sp, text, session="s"):
-    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default")
+    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default", source_scope="dm")
 
 
 def _neutral(n):
@@ -204,7 +204,7 @@ def test_candidate_path_reuses_the_verdict_and_makes_no_extra_model_call():
         llm = _FnLLM(lambda system, user: json.dumps({"is_fact": True, "entity": ""}))
         conn, sp, living, consolidator = _env(d, llm_client=llm)
         try:
-            row = sp.append_log("s", "user", "一条没有任何卡名的候选事实")
+            row = sp.append_log("s", "user", "一条没有任何卡名的候选事实", source_scope="dm")
             sp.mark_judged(row, "candidate", 0.9, "batch_judge", None)
             sp.conn.commit()
             report = _run(consolidator, "apply")
@@ -374,7 +374,7 @@ def test_deadline_stops_new_model_calls_for_routing_and_candidate_verification()
             conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
                 lid = _add(sp, _neutral(1))
-                row = sp.append_log("s", "user", "一条候选事实")
+                row = sp.append_log("s", "user", "一条候选事实", source_scope="dm")
                 sp.mark_judged(row, "candidate", 0.9, "batch_judge", None)
                 sp.conn.commit()
                 report = _run(consolidator, "apply")

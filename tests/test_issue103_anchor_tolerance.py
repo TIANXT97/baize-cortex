@@ -74,7 +74,7 @@ def _env(d, llm=None):
 
 
 def _add(sp, text, session="s"):
-    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default")
+    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default", source_scope="dm")
 
 
 def _hot(conn):
@@ -316,7 +316,7 @@ def test_unknown_anchor_candidate_is_verified_but_not_routed():
         llm = _QueueLLM([verdict])
         conn, sp, living, consolidator = _env(d, llm=llm)
         try:
-            lid = sp.append_log("s", "user", "proj:tailscale 的组网走中继回退", phase_hint=CANDIDATE_HINT)
+            lid = sp.append_log("s", "user", "proj:tailscale 的组网走中继回退", phase_hint=CANDIDATE_HINT, source_scope="dm")
             report = _run(consolidator, "apply")
             assert len(llm.calls) == 1, "only the verification call, no routing call"
             assert report["candidates"]["verified"] == 0

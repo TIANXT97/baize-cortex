@@ -13,6 +13,7 @@ CREATE TABLE IF NOT EXISTS scratchpad_log (
     session_id TEXT NOT NULL,
     role TEXT NOT NULL,                  -- 'user' | 'assistant' | 'system'
     raw_text TEXT NOT NULL,
+    source_scope TEXT CHECK (source_scope IN ('dm', 'group') OR source_scope IS NULL),
     phase_hint TEXT,                     -- 由 System 1 (Drex-Max) 打上的相变候选标: 'approval' | 'rejection' | 'exploration'
     noul_score REAL DEFAULT 0.0,         -- 显著性得分
     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP

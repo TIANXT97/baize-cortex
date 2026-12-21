@@ -89,7 +89,7 @@ def _card(tc, decision=OLD):
 
 
 def _log(tc, text, hint="approval", session="s1"):
-    resp = tc.post("/v1/scratchpad/log", json={"session_id": session, "role": "user", "raw_text": text, "phase_hint": hint})
+    resp = tc.post("/v1/scratchpad/log", json={"session_id": session, "role": "user", "raw_text": text, "phase_hint": hint, "scope": "dm"})
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 

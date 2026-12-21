@@ -32,7 +32,7 @@ from baize.core.scratchpad import (
 from baize.core.temporal_graph import BiTemporalGraphManager
 from baize.core.seeds import seed_initial_assets
 from baize.core.visibility import (
-    SCOPE_DM, VISIBILITY_GROUP_OK, VISIBILITY_PRIVATE, normalize_scope, visibility_of,
+    SCOPE_DM, SCOPE_GROUP, VISIBILITY_GROUP_OK, VISIBILITY_PRIVATE, normalize_scope, visibility_of,
 )
 from baize.intelligence.phase_detector import llm_client_from_env
 from baize.intelligence.ppr_engine import PPREngine
@@ -68,8 +68,10 @@ def _graph_time() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _explicit_anchor_route(living: LivingStateManager, content: str):
-    """Resolve only a leading cortex anchor against active cards and their aliases."""
+def _explicit_anchor_route(living: LivingStateManager, content: str, scope: Optional[str] = None):
+    """Resolve only DM anchors; other or unknown sources remain queued."""
+    if scope != SCOPE_DM:
+        return ("source_scope_group" if scope == SCOPE_GROUP else "source_scope_unknown"), None
     states = living.list_active_states()
     anchor_map = anchor_map_of((state["entity_id"], _anchor_names(state)) for state in states)
     name = leading_anchor_name(content)
@@ -87,6 +89,7 @@ class ScratchpadLogIn(BaseModel):
     noul_score: float = 0.0
     idempotency_key: Optional[str] = None
     category: Optional[str] = None
+    scope: Optional[Literal["dm", "group"]] = None
 
 
 class CortexAddIn(BaseModel):
@@ -98,6 +101,7 @@ class CortexAddIn(BaseModel):
     supersedes_id: Optional[int] = None
     origin: Optional[str] = None
     moved_from: Optional[str] = None
+    scope: Optional[Literal["dm", "group"]] = None
 
 
 class DecisionIn(BaseModel):
@@ -343,6 +347,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     body.session_id, body.role, body.raw_text, phase_hint, body.noul_score,
                     idempotency_key=body.idempotency_key, agent_id=agent_id, category=body.category,
                     reason=reason,
+                    source_scope=body.scope,
                 )
             except sqlite3.IntegrityError:
                 app.state.conn.rollback()
@@ -385,7 +390,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 stored = f"{anchor} {raw_content}" if anchor else raw_content
             existing = app.state.scratchpad.find_by_idempotency_key(key)
             if existing:
-                route_status, route_target = _explicit_anchor_route(app.state.living, stored)
+                route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
                 touch_after_add(body.origin)
                 return {
                     **deduplicated(existing, agent_id),
@@ -401,7 +406,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     (reason, raw_content, stored),
                 ).fetchone()
                 if same:
-                    route_status, route_target = _explicit_anchor_route(app.state.living, stored)
+                    route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
                     touch_after_add(body.origin)
                     return {
                         **deduplicated(same, agent_id),
@@ -412,9 +417,10 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     }
             try:
                 new_id = app.state.scratchpad.add_explicit(
-                    body.session_id, stored, body.category, reason, key, agent_id, commit=False
+                    body.session_id, stored, body.category, reason, key, agent_id,
+                    commit=False, source_scope=body.scope,
                 )
-                route_status, route_target = _explicit_anchor_route(app.state.living, stored)
+                route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
                 if route_target is not None:
                     current = app.state.living.get_state(route_target)
                     created_at = conn.execute(
@@ -453,7 +459,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 conn.rollback()
                 existing = app.state.scratchpad.find_by_idempotency_key(key)
                 if existing:
-                    route_status, route_target = _explicit_anchor_route(app.state.living, stored)
+                    route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
                     return {
                         **deduplicated(existing, agent_id),
                         "idempotency_key": key,

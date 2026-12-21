@@ -24,8 +24,8 @@ def test_anchorless_authoritative_approval_is_consumed():
         conn = init_db(os.path.join(d, "n.db"))
         try:
             sp = ScratchpadManager(conn)
-            sp.append_log("s", "user", "proj:f 定案:方案一", phase_hint="approval")
-            sp.append_log("s", "user", "无锚点定案:方案二", phase_hint="approval")
+            sp.append_log("s", "user", "proj:f 定案:方案一", phase_hint="approval", source_scope="dm")
+            sp.append_log("s", "user", "无锚点定案:方案二", phase_hint="approval", source_scope="dm")
             report = DreamConsolidator(conn, archive_dir=os.path.join(d, "a")).run_consolidation()
             assert "proj:f" in report["updated_states"]
             assert report["archived_logs"] == 2

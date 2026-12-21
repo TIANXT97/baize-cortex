@@ -28,7 +28,7 @@ def _card(tc, entity="proj:baize", name="项目卡甲", decision="白泽 Cortex 
 
 
 def _add(tc, text):
-    resp = tc.post("/v1/cortex/add", json={"session_id": "s", "content": text, "category": "fact", "reason": "r"})
+    resp = tc.post("/v1/cortex/add", json={"session_id": "s", "content": text, "category": "fact", "reason": "r", "scope": "dm"})
     assert resp.status_code == 200, resp.text
     return resp.json()["id"]
 
@@ -129,7 +129,7 @@ def test_fusion_is_read_only():
             LivingStateManager(conn).update_decision("proj:baize", "项目卡甲", "白泽 Cortex 对照定案")
             sp = ScratchpadManager(conn)
             text = "修复上线实测 commit 0b8b352 已验收"
-            sp.add_explicit("s", text, "fact", "r", idempotency_key("s", text), "default")
+            sp.add_explicit("s", text, "fact", "r", idempotency_key("s", text), "default", source_scope="dm")
             rows = conn.execute("SELECT * FROM scratchpad_log").fetchall()
             card = "SELECT entity_id, display_name, version, status, current_decision, metadata_json, updated_at FROM living_states"
             cards = conn.execute(card).fetchall()

@@ -42,6 +42,7 @@ def _add(tc, content, session_id="issue97"):
             "content": content,
             "category": "fact",
             "reason": "issue97 test",
+            "scope": "dm",
         },
     )
     assert response.status_code == 200, response.text
@@ -97,6 +98,7 @@ def _add_failed_user_write(tc, content):
             "reason": "issue97 failed write",
             "origin": WRITE_FAILED_ORIGIN,
             "moved_from": "USER.md",
+            "scope": "dm",
         },
     )
     assert response.status_code == 200, response.text

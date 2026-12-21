@@ -27,9 +27,9 @@ def test_consecutive_archives_are_unique_and_lossless():
         try:
             sp = ScratchpadManager(conn)
             archive = os.path.join(d, "arc")
-            sp.append_log("s", "user", "proj:a 定案:方案1", phase_hint="approval")
+            sp.append_log("s", "user", "proj:a 定案:方案1", phase_hint="approval", source_scope="dm")
             first = DreamConsolidator(conn, archive_dir=archive).run_consolidation()
-            sp.append_log("s", "user", "proj:a 定案:方案2", phase_hint="approval")
+            sp.append_log("s", "user", "proj:a 定案:方案2", phase_hint="approval", source_scope="dm")
             second = DreamConsolidator(conn, archive_dir=archive).run_consolidation()
 
             assert first["archive_file"] != second["archive_file"]
@@ -44,9 +44,9 @@ def test_unfolded_drafts_survive_archive():
         conn = init_db(os.path.join(d, "k.db"))
         try:
             sp = ScratchpadManager(conn)
-            sp.append_log("s", "user", "随手记的排障碎屑")
-            sp.append_log("s", "user", "无实体的定案:X", phase_hint="approval")
-            sp.append_log("s", "user", "proj:b 定案:Y", phase_hint="approval")
+            sp.append_log("s", "user", "随手记的排障碎屑", source_scope="dm")
+            sp.append_log("s", "user", "无实体的定案:X", phase_hint="approval", source_scope="dm")
+            sp.append_log("s", "user", "proj:b 定案:Y", phase_hint="approval", source_scope="dm")
             report = DreamConsolidator(conn, archive_dir=os.path.join(d, "a")).run_consolidation()
 
             assert report["archived_logs"] == 1
@@ -61,9 +61,9 @@ def test_assistant_and_hypothetical_cannot_overwrite_decision():
         try:
             LivingStateManager(conn).update_decision("proj:c", "C", "方案A")
             sp = ScratchpadManager(conn)
-            sp.append_log("s", "assistant", "proj:c 定案:方案B", phase_hint="approval")
-            sp.append_log("s", "user", "proj:c 如果定案:方案C?", phase_hint="approval")
-            sp.append_log("s", "user", "proj:c 探讨 定案:方案D", phase_hint="exploration")
+            sp.append_log("s", "assistant", "proj:c 定案:方案B", phase_hint="approval", source_scope="dm")
+            sp.append_log("s", "user", "proj:c 如果定案:方案C?", phase_hint="approval", source_scope="dm")
+            sp.append_log("s", "user", "proj:c 探讨 定案:方案D", phase_hint="exploration", source_scope="dm")
             report = DreamConsolidator(conn, archive_dir=os.path.join(d, "a")).run_consolidation()
 
             assert report["status"] == "ok"
@@ -84,7 +84,7 @@ def test_decision_update_keeps_aliases_and_rewires_graph():
             graph.upsert_node("plan:old", "旧方案", "rule")
             graph.add_edge("proj:d", "plan:old", "decided_as", valid_at="2000-01-01 00:00:00")
 
-            ScratchpadManager(conn).append_log("s", "user", "proj:d 定案:新方案", phase_hint="approval")
+            ScratchpadManager(conn).append_log("s", "user", "proj:d 定案:新方案", phase_hint="approval", source_scope="dm")
             DreamConsolidator(conn, archive_dir=os.path.join(d, "a")).run_consolidation()
 
             state = living.get_state("proj:d")

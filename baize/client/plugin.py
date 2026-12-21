@@ -239,7 +239,8 @@ class CortexClient:
         return status, _retry_after(headers)
 
     def cortex_add(
-        self, content: str, category: str, reason: str, supersedes_id: Optional[int] = None
+        self, content: str, category: str, reason: str, supersedes_id: Optional[int] = None,
+        *, scope: Optional[str] = None, session_id: str = "",
     ) -> Dict[str, Any]:
         normalized = normalize_content(content or "")
         if not normalized:
@@ -250,7 +251,9 @@ class CortexClient:
             return {"status": "error", "message": f"category 必须是 {sorted(CATEGORIES)} 之一"}
         if len(reason or "") > MAX_REASON:
             return {"status": "error", "message": f"reason 超过 {MAX_REASON} 字符"}
-        return self._deliver(normalized, category, reason or "", supersedes_id, None)
+        return self._deliver(
+            normalized, category, reason or "", supersedes_id, None, scope=scope, session_id=session_id
+        )
 
     def bind_session(
         self, session_id: str, chat_type: Any = None, *, parent_session_id: str = "", reason: str = ""
@@ -409,7 +412,8 @@ class CortexClient:
             return "" if as_text else []
 
     def record_config_change(
-        self, tool: str, key: str, before: Any, after: Any, stamp: Optional[str] = None
+        self, tool: str, key: str, before: Any, after: Any, stamp: Optional[str] = None,
+        *, scope: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Issue #44 E 项(CTO 会诊 PR2):工具动作成功后的事后沉淀,不依赖事前判定是否定案。
 
@@ -422,32 +426,36 @@ class CortexClient:
             f"配置变更: {tool or 'unknown'} 将 {key} 从「{before_text}」改为「{after_text}」({now} UTC)"
         )
         reason = f"config_change:{tool or 'unknown'}"[:MAX_REASON]
-        return self._deliver(content, "rule", reason, None, "tool_config_change")
+        return self._deliver(content, "rule", reason, None, "tool_config_change", scope=scope)
 
     def sync_turn(
         self, user_content: str, assistant_content: str, *, session_id: str = "",
-        messages: Optional[List[Dict[str, Any]]] = None, **_: Any,
+        messages: Optional[List[Dict[str, Any]]] = None, scope: Optional[str] = None, **_: Any,
     ) -> None:
         """Hermes MemoryProvider 契约:每轮写 Layer 0,user 行经快速门打标,assistant 行恒不打标。失败只记日志。
 
         messages 是 Hermes 传来的本轮消息列表(入口打了补丁才会转进来),用来兜住 memory 工具超上限写失败的内容。"""
         session = session_id or self._session_id
+        source_scope = scope if scope in (SCOPE_DM, SCOPE_GROUP) else self.scope_for(session)
         if user_content:
             hint, category, noul = self._classify(user_content)
-            self._log_turn(session, "user", user_content, hint, noul, category)
+            self._log_turn(session, "user", user_content, hint, noul, category, source_scope)
         if assistant_content:
-            self._log_turn(session, "assistant", assistant_content, None, 0.0, None)
+            self._log_turn(session, "assistant", assistant_content, None, 0.0, None, source_scope)
         if messages:
-            self.store_failed_memory_writes(messages, session_id=session)
+            self.store_failed_memory_writes(messages, session_id=session, scope=source_scope)
 
-    def store_failed_memory_writes(self, messages: Any, *, session_id: str = "") -> int:
+    def store_failed_memory_writes(
+        self, messages: Any, *, session_id: str = "", scope: Optional[str] = None
+    ) -> int:
         """memory 工具因超上限拒绝写入的 add/replace,把内容改存进 cortex(explicit_addition,带 moved_from)。
 
         Hermes 写失败时不会触发 on_memory_write,这是唯一能拿到这类内容的路。只在私聊会话做(与镜像的群聊隔离一致);
         同一条重复失败只存一次(进程内去重 + 服务端按幂等键与内容去重)。任何异常只记日志。返回本次新提交的条数。"""
         try:
             session = session_id or self._session_id
-            if self._scopes.scope(session) != SCOPE_DM:
+            source_scope = scope if scope in (SCOPE_DM, SCOPE_GROUP) else self.scope_for(session)
+            if source_scope != SCOPE_DM:
                 return 0
             saved = 0
             for target, content in failed_memory_writes(messages):
@@ -462,7 +470,8 @@ class CortexClient:
                 self._failed_seen[seen_key] = True
                 reason = f"moved_from={target};write_failed"
                 result = self._deliver(
-                    content, "fact", reason, None, WRITE_FAILED_ORIGIN, extra={"moved_from": target}
+                    content, "fact", reason, None, WRITE_FAILED_ORIGIN,
+                    extra={"moved_from": target}, scope=source_scope,
                 )
                 if result.get("status") in ("ok", "queued") and not result.get("deduplicated"):
                     saved += 1
@@ -493,10 +502,12 @@ class CortexClient:
         return None, None, noul
 
     def _log_turn(
-        self, session: str, role: str, text: str, hint: Optional[str], noul: float, category: Optional[str]
+        self, session: str, role: str, text: str, hint: Optional[str], noul: float,
+        category: Optional[str], scope: Optional[str] = None,
     ) -> None:
         body: Dict[str, Any] = {
-            "session_id": session, "role": role, "raw_text": text, "phase_hint": hint, "noul_score": noul,
+            "session_id": session, "role": role, "raw_text": text, "phase_hint": hint,
+            "noul_score": noul, "scope": scope if scope in (SCOPE_DM, SCOPE_GROUP) else self.scope_for(session),
         }
         if category:
             body["category"] = category
@@ -508,7 +519,8 @@ class CortexClient:
             log.exception("scratchpad 写入失败,已忽略")
 
     def on_memory_write(
-        self, action: str, target: str, content: str, metadata: Optional[Dict[str, Any]] = None
+        self, action: str, target: str, content: str, metadata: Optional[Dict[str, Any]] = None,
+        *, scope: Optional[str] = None,
     ) -> None:
         try:
             if (metadata or {}).get("origin") == "writeback":
@@ -519,20 +531,24 @@ class CortexClient:
             if not normalized:
                 return
             reason = f"{MIRROR_ORIGIN}:{action}:{target}"[:MAX_REASON]
-            payload = self._payload(normalized, "fact", reason, None, MIRROR_ORIGIN)
+            payload = self._payload(normalized, "fact", reason, None, MIRROR_ORIGIN, scope=scope)
             self._outbox.enqueue(payload, payload["idempotency_key"])
         except Exception:
             log.exception("memory 镜像入队失败,已忽略")
 
     def _payload(
-        self, content: str, category: str, reason: str, supersedes_id: Optional[int], origin: Optional[str]
+        self, content: str, category: str, reason: str, supersedes_id: Optional[int], origin: Optional[str],
+        *, scope: Optional[str] = None, session_id: str = "",
     ) -> Dict[str, Any]:
+        sid = session_id or self._session_id
+        source_scope = scope if scope in (SCOPE_DM, SCOPE_GROUP) else self.scope_for(sid)
         payload: Dict[str, Any] = {
-            "session_id": self._session_id,
+            "session_id": sid,
             "content": content,
             "category": category,
             "reason": reason,
-            "idempotency_key": idempotency_key(self._session_id, content),
+            "scope": source_scope,
+            "idempotency_key": idempotency_key(sid, content),
         }
         if supersedes_id is not None:
             payload["supersedes_id"] = supersedes_id
@@ -542,9 +558,11 @@ class CortexClient:
 
     def _deliver(
         self, content: str, category: str, reason: str, supersedes_id: Optional[int], origin: Optional[str],
-        extra: Optional[Dict[str, Any]] = None,
+        extra: Optional[Dict[str, Any]] = None, *, scope: Optional[str] = None, session_id: str = "",
     ) -> Dict[str, Any]:
-        payload = self._payload(content, category, reason, supersedes_id, origin)
+        payload = self._payload(
+            content, category, reason, supersedes_id, origin, scope=scope, session_id=session_id
+        )
         if extra:
             payload.update(extra)
         key = payload["idempotency_key"]

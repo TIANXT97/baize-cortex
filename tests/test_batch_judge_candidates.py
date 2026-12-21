@@ -43,10 +43,10 @@ def test_append_log_judge_status_state_machine():
             os.environ["CORTEX_BATCH_JUDGE"] = "on"
             try:
                 sp = ScratchpadManager(conn)
-                plain = sp.append_log("s", "user", "随便聊聊")
-                assistant = sp.append_log("s", "assistant", "好的主人")
-                approval = sp.append_log("s", "user", "就这么定", phase_hint="approval")
-                explicit = sp.add_explicit("s", "记住这条", "fact", "r", "k1", None)
+                plain = sp.append_log("s", "user", "随便聊聊", source_scope="dm")
+                assistant = sp.append_log("s", "assistant", "好的主人", source_scope="dm")
+                approval = sp.append_log("s", "user", "就这么定", phase_hint="approval", source_scope="dm")
+                explicit = sp.add_explicit("s", "记住这条", "fact", "r", "k1", None, source_scope="dm")
                 rows = dict(conn.execute(
                     "SELECT id, judge_status FROM scratchpad_log"
                 ).fetchall())
@@ -57,7 +57,7 @@ def test_append_log_judge_status_state_machine():
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
             # 开关关闭时普通行保持 NULL(历史同语义,可被默认 purge 清退)
-            off = ScratchpadManager(conn).append_log("s", "user", "管线关闭期")
+            off = ScratchpadManager(conn).append_log("s", "user", "管线关闭期", source_scope="dm")
             assert conn.execute(
                 "SELECT judge_status FROM scratchpad_log WHERE id = ?", (off,)
             ).fetchone()[0] is None
@@ -73,11 +73,11 @@ def test_batch_judge_confidence_gates_and_candidate_channels():
             try:
                 sp = ScratchpadManager(conn)
                 ids = [
-                    sp.append_log("s1", "user", "同意该方案,按计划执行"),       # 高置信定案 → approval
-                    sp.append_log("s1", "user", "下月打算把测试环境迁到新机房"),     # 弱信号计划 → candidate
-                    sp.append_log("s1", "user", "我的服务器IP是192.0.2.10"),  # 高 noul 事实 → candidate
-                    sp.append_log("s1", "user", "今天天气不错"),                 # 闲聊 → 不打标
-                    sp.append_log("s2", "user", "不对,上次那个结论有误,作废"),  # 高置信推翻 → rejection
+                    sp.append_log("s1", "user", "同意该方案,按计划执行", source_scope="dm"),       # 高置信定案 → approval
+                    sp.append_log("s1", "user", "下月打算把测试环境迁到新机房", source_scope="dm"),     # 弱信号计划 → candidate
+                    sp.append_log("s1", "user", "我的服务器IP是192.0.2.10", source_scope="dm"),  # 高 noul 事实 → candidate
+                    sp.append_log("s1", "user", "今天天气不错", source_scope="dm"),                 # 闲聊 → 不打标
+                    sp.append_log("s2", "user", "不对,上次那个结论有误,作废", source_scope="dm"),  # 高置信推翻 → rejection
                 ]
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
@@ -118,7 +118,7 @@ def test_batch_judge_retry_then_failed_terminal():
         try:
             os.environ["CORTEX_BATCH_JUDGE"] = "on"
             try:
-                row_id = ScratchpadManager(conn).append_log("s", "user", "待判文本")
+                row_id = ScratchpadManager(conn).append_log("s", "user", "待判文本", source_scope="dm")
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
             llm = _QueueLLM([ValueError("坏 JSON"), ValueError("坏 JSON"), ValueError("坏 JSON")])
@@ -145,9 +145,9 @@ def test_consolidation_verifies_and_folds_candidates_without_supersede():
         try:
             LivingStateManager(conn).update_decision("proj:x", "X卡", "现役定案")
             sp = ScratchpadManager(conn)
-            good = sp.append_log("s", "user", "我的服务器IP是192.0.2.10")
+            good = sp.append_log("s", "user", "我的服务器IP是192.0.2.10", source_scope="dm")
             sp.mark_judged(good, "candidate", 0.98, "batch_judge")
-            bad = sp.append_log("s", "user", "下月打算把测试环境迁到新机房")
+            bad = sp.append_log("s", "user", "下月打算把测试环境迁到新机房", source_scope="dm")
             sp.mark_judged(bad, "candidate", 0.36, "batch_judge")
             conn.commit()
 
@@ -177,7 +177,7 @@ def test_consolidation_without_llm_leaves_candidates_skipped():
         conn, consolidator = _env(d, llm_client=None)
         try:
             sp = ScratchpadManager(conn)
-            row_id = sp.append_log("s", "user", "我的服务器IP是192.0.2.10")
+            row_id = sp.append_log("s", "user", "我的服务器IP是192.0.2.10", source_scope="dm")
             sp.mark_judged(row_id, "candidate", 0.98, "batch_judge")
             conn.commit()
             report = consolidator.run_consolidation()
@@ -194,7 +194,7 @@ def test_batch_judge_step_respects_switch():
             os.environ["CORTEX_BATCH_JUDGE"] = "on"
             try:
                 sp = ScratchpadManager(conn)
-                row_id = sp.append_log("s", "user", "待判")
+                row_id = sp.append_log("s", "user", "待判", source_scope="dm")
                 llm = _QueueLLM(["[" + _verdict(row_id, "chitchat", 0.01, 0.9) + "]"])
                 consolidator = DreamConsolidator(
                     conn, archive_dir=os.path.join(d, "arc"), llm_client=llm
@@ -241,7 +241,7 @@ def test_batch_judge_step_failure_does_not_block_consolidation():
         os.environ["CORTEX_BATCH_JUDGE"] = "on"
         BatchJudgeRunner.run = _boom
         try:
-            ScratchpadManager(conn).append_log("s", "user", "proj:x 定案:方案B", phase_hint="approval")
+            ScratchpadManager(conn).append_log("s", "user", "proj:x 定案:方案B", phase_hint="approval", source_scope="dm")
             report = consolidator.run_consolidation()
             assert report["status"] == "ok"
             assert report["batch_judge"]["status"] == "failed"
@@ -262,8 +262,8 @@ def test_batch_judge_tags_candidate_kind():
             os.environ["CORTEX_BATCH_JUDGE"] = "on"
             try:
                 sp = ScratchpadManager(conn)
-                weak_decision = sp.append_log("s", "user", "好,那就这样")
-                fact = sp.append_log("s", "user", "我的服务器IP是192.0.2.10")
+                weak_decision = sp.append_log("s", "user", "好,那就这样", source_scope="dm")
+                fact = sp.append_log("s", "user", "我的服务器IP是192.0.2.10", source_scope="dm")
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
             llm = _QueueLLM(["[" + ",".join([
@@ -289,7 +289,7 @@ def test_decision_candidate_verified_with_decision_question():
         try:
             LivingStateManager(conn).update_decision("proj:x", "X卡", "现役定案")
             sp = ScratchpadManager(conn)
-            row_id = sp.append_log("s", "user", "好,那就这样")
+            row_id = sp.append_log("s", "user", "好,那就这样", source_scope="dm")
             sp.mark_judged(row_id, "candidate", 0.2, "batch_judge", category="decision")
             conn.commit()
 
@@ -320,9 +320,9 @@ def test_candidate_reject_reasons_distinguish_kind():
         conn, consolidator = _env(d, llm_client=llm)
         try:
             sp = ScratchpadManager(conn)
-            fact = sp.append_log("s", "user", "我觉得服务器可能是两台")
+            fact = sp.append_log("s", "user", "我觉得服务器可能是两台", source_scope="dm")
             sp.mark_judged(fact, "candidate", 0.9, "batch_judge", category="fact")
-            plan = sp.append_log("s", "user", "下月打算把测试环境迁到新机房")
+            plan = sp.append_log("s", "user", "下月打算把测试环境迁到新机房", source_scope="dm")
             sp.mark_judged(plan, "candidate", 0.36, "batch_judge", category="decision")
             conn.commit()
 
@@ -339,7 +339,7 @@ def test_candidate_recall_channel_is_lowest_authority_fallback():
         conn, _ = _env(d)
         try:
             sp = ScratchpadManager(conn)
-            cand = sp.append_log("s", "user", "我的服务器IP是192.0.2.10,5台4C8G")
+            cand = sp.append_log("s", "user", "我的服务器IP是192.0.2.10,5台4C8G", source_scope="dm")
             sp.mark_judged(cand, "candidate", 0.98, "batch_judge")
             router = CognitiveRecallRouter(conn)
             out = router.recall("服务器IP", scope="dm")
@@ -349,7 +349,7 @@ def test_candidate_recall_channel_is_lowest_authority_fallback():
             assert any("服务器IP" in f["text"] for f in out["facts"])
 
             # explicit 优先于 candidate
-            sp.add_explicit("s", "服务器IP是127.0.0.1", "fact", "r", "k-e", None)
+            sp.add_explicit("s", "服务器IP是127.0.0.1", "fact", "r", "k-e", None, source_scope="dm")
             out2 = router.recall("服务器IP", scope="dm")
             assert out2["strategy"] == "SCRATCHPAD_EXPLICIT_FALLBACK", out2
 
@@ -368,7 +368,7 @@ def test_purge_protects_pending_and_backfill_requires_window():
         try:
             os.environ["CORTEX_BATCH_JUDGE"] = "on"
             try:
-                pending = ScratchpadManager(conn).append_log("s", "user", "待判文本")
+                pending = ScratchpadManager(conn).append_log("s", "user", "待判文本", source_scope="dm")
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
             dry = consolidator.purge_scratchpad(role="user", dry_run=True)

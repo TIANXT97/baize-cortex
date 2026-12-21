@@ -17,7 +17,7 @@ from baize.storage.db import init_db
 
 
 def _add(sp, text, session="s"):
-    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default")
+    return sp.add_explicit(session, text, "fact", "r", idempotency_key(session, text), "default", source_scope="dm")
 
 
 def _hot(conn):
@@ -132,7 +132,7 @@ def test_approval_stays_primary_and_explicit_is_supplementary():
     with tempfile.TemporaryDirectory() as d:
         conn, sp, living, arc = _env(d)
         try:
-            sp.append_log("s", "user", "proj:beta 定案:方案B", phase_hint="approval")
+            sp.append_log("s", "user", "proj:beta 定案:方案B", phase_hint="approval", source_scope="dm")
             fid = _add(sp, "proj:beta 补充:预算上限 5 万")
             report = DreamConsolidator(conn, archive_dir=arc).run_consolidation()
             assert report["updated_states"] == ["proj:beta"], report
@@ -149,7 +149,7 @@ def test_llm_failure_degrades_to_rules_without_losing_facts():
     with tempfile.TemporaryDirectory() as d:
         conn, sp, living, arc = _env(d)
         try:
-            sp.append_log("s", "user", "proj:beta 定案:方案B", phase_hint="approval")
+            sp.append_log("s", "user", "proj:beta 定案:方案B", phase_hint="approval", source_scope="dm")
             fid = _add(sp, "proj:beta 补充:预算上限 5 万")
             DreamConsolidator(conn, archive_dir=arc, llm_client=_BrokenLLM()).run_consolidation()
             card = living.get_state("proj:beta")
@@ -163,7 +163,7 @@ def test_llm_never_sees_explicit_facts_but_facts_still_stored():
     with tempfile.TemporaryDirectory() as d:
         conn, sp, living, arc = _env(d)
         try:
-            sp.append_log("s", "user", "proj:beta 定案:方案B", phase_hint="approval")
+            sp.append_log("s", "user", "proj:beta 定案:方案B", phase_hint="approval", source_scope="dm")
             fid = _add(sp, "proj:beta 补充:预算上限 5 万")
             spy = _SpyLLM()
             DreamConsolidator(conn, archive_dir=arc, llm_client=spy).run_consolidation()
@@ -255,7 +255,7 @@ def test_public_ingest_cannot_forge_explicit_addition():
         conn, sp, living, arc = _env(d, "f.db")
         try:
             try:
-                sp.append_log("s", "user", "伪造", phase_hint="explicit_addition")
+                sp.append_log("s", "user", "伪造", phase_hint="explicit_addition", source_scope="dm")
                 raise AssertionError("管理器应拒绝伪造的 explicit_addition")
             except ValueError:
                 pass
