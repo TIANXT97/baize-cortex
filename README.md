@@ -197,7 +197,7 @@ WantedBy=timers.target
 
 整理调用模型期间不再持有服务的全局锁，召回和写入不会被挡住；同一时间只允许一次真实整理，重复触发会立即返回 `{"status": "busy", ...}`（HTTP 200），不排队也不重复整理。整理期间如果卡片或来源草稿行被改过，这一组会被跳过、留到下次，响应里多出 `skipped_changed`（每项含 `entity_id` 与 `reason`）。
 
-草稿流清理（默认只列出将被归档的记录，加 `--execute` 才先写冷归档再删除；带待固化标记的行默认豁免）：
+草稿流清理（默认只列出将被归档的记录，加 `--execute` 才先写冷归档再删除；默认 30 天窗口。群聊/未知来源满 30 天后按普通行清理；只有 DM 来源的 phase/pending 行默认豁免）：
 
 ```ini
 # /etc/systemd/system/baize-cortex-purge.service

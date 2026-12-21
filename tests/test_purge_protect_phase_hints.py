@@ -65,14 +65,16 @@ def test_default_dry_run_exempts_pending_phase_records():
             conn.close()
 
 
-def test_unfiltered_purge_still_protects_pending_records():
+def test_default_retention_purge_protects_dm_pending_records():
     with tempfile.TemporaryDirectory() as d:
         conn = init_db(os.path.join(d, "b.db"))
         try:
             ids = _seed(conn)
             report = DreamConsolidator(conn, archive_dir=os.path.join(d, "arc")).purge_scratchpad(dry_run=False)
-            assert report["purged"] == 3
-            assert _remaining(conn) == _pending(ids)
+            assert report["purged"] == 2
+            assert report["retention_days"] == 30
+            assert report["cutoff_source"] == "default_retention"
+            assert _remaining(conn) == sorted(_pending(ids) + [ids["recent"]])
         finally:
             conn.close()
 
@@ -151,6 +153,7 @@ def test_cli_requires_flag_to_touch_pending_records():
         code, report = _cli("--db", db, "--archive-dir", arc, "--days", "30", "--execute")
         assert code == 0 and report["purged"] == 2 and report["protected_pending"] == 3
         assert report["ids"] == [ids["plain_user"], ids["plain_assistant"]]
+        assert report["retention_days"] == 30 and report["cutoff_source"] == "retention_days"
 
         code, report = _cli("--db", db, "--archive-dir", arc, "--days", "30", "--include-pending-phase")
         assert code == 0 and report["dry_run"] is True and report["ids"] == _pending(ids)
