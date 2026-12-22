@@ -5,7 +5,7 @@ import tempfile
 from baize.client.recall import extract_memories
 from baize.core.consolidator import DreamConsolidator
 from baize.core.scratchpad import ScratchpadManager
-from baize.intelligence.batch_judge import BatchJudgeRunner
+from baize.intelligence.batch_judge import BatchJudgeRunner, _VERIFY_PROMPT
 from baize.intelligence.recall_router import CognitiveRecallRouter
 from baize.storage.db import init_db
 
@@ -101,3 +101,101 @@ if __name__ == "__main__":
     test_candidate_verification_requires_json_boolean()
     test_full_candidate_response_preserves_unverified_label()
     print("Issue #64 模型响应与候选注入契约测试通过")
+
+class _QueuedReplies:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def chat(self, system, user):
+        self.calls.append((system, user))
+        reply = self.replies.pop(0)
+        if isinstance(reply, Exception):
+            raise reply
+        return reply
+
+
+def _authority_verdict(row_id, phase):
+    return {"id": row_id, "phase": phase, "noul": 0.2, "confidence": 0.99}
+
+
+def test_authority_verification_keeps_true_and_downgrades_false_or_invalid_phase():
+    batch = [
+        {"id": 1, "raw_text": "正式决定按方案执行"},
+        {"id": 2, "raw_text": "一次性许可"},
+        {"id": 3, "raw_text": "单次操作"},
+    ]
+    llm = _QueuedReplies([
+        json.dumps([
+            _authority_verdict(1, "decision_approved"),
+            _authority_verdict(2, "rejection"),
+            _authority_verdict(3, "decision_approved"),
+        ]),
+        json.dumps([
+            {"id": 1, "verified": True},
+            {"id": 2, "verified": False, "phase": "exploration"},
+            {"id": 3, "verified": False, "phase": "not-a-phase"},
+        ]),
+    ])
+    runner = BatchJudgeRunner(None, llm)
+    verdicts = runner._judge_batch(batch)
+
+    assert [row["phase"] for row in verdicts] == ["decision_approved", "exploration", "exploration"]
+    assert [row["confidence"] for row in verdicts] == [0.99, 0.89, 0.89]
+    assert len(llm.calls) == 2 and llm.calls[1][0] == _VERIFY_PROMPT
+    assert [row["id"] for row in json.loads(llm.calls[1][1])] == [1, 2, 3]
+    assert runner.verify_calls == 1 and runner.verify_downgraded == 2
+
+
+def test_authority_verification_missing_id_uses_phase_fallback():
+    batch = [{"id": 11, "raw_text": "取消旧结论"}]
+    llm = _QueuedReplies([
+        json.dumps([_authority_verdict(11, "rejection")]),
+        json.dumps([]),
+    ])
+    runner = BatchJudgeRunner(None, llm)
+
+    verdict = runner._judge_batch(batch)[0]
+
+    assert verdict["phase"] == "chitchat" and verdict["confidence"] < 0.9
+    assert runner.verify_calls == 1 and runner.verify_downgraded == 1
+
+
+def test_authority_verification_error_downgrades_whole_batch_without_failure():
+    batch = [
+        {"id": 21, "raw_text": "初判定案"},
+        {"id": 22, "raw_text": "初判推翻"},
+    ]
+    llm = _QueuedReplies([
+        json.dumps([_authority_verdict(21, "decision_approved"), _authority_verdict(22, "rejection")]),
+        RuntimeError("verification unavailable"),
+    ])
+    runner = BatchJudgeRunner(None, llm)
+
+    verdicts = runner._judge_batch(batch)
+
+    assert [row["phase"] for row in verdicts] == ["exploration", "chitchat"]
+    assert all(row["confidence"] < 0.9 for row in verdicts)
+    assert runner.verify_calls == 1 and runner.verify_downgraded == 2
+
+
+def test_run_reports_verification_call_and_downgrade_counts():
+    conn = init_db(":memory:")
+    try:
+        scratchpad = ScratchpadManager(conn)
+        first = scratchpad.append_log("s", "user", "保留正式决定")
+        second = scratchpad.append_log("s", "user", "拒绝但复核缺失")
+        conn.execute("UPDATE scratchpad_log SET judge_status = 'pending'")
+        conn.commit()
+        llm = _QueuedReplies([
+            json.dumps([_authority_verdict(first, "decision_approved"), _authority_verdict(second, "rejection")]),
+            json.dumps([{"id": first, "verified": True}]),
+        ])
+
+        report = BatchJudgeRunner(conn, llm, batch_size=10).run()
+
+        assert report["batches"] == 1 and report["judged"] == 2
+        assert report["verify_calls"] == 1 and report["verify_downgraded"] == 1
+        assert report["approved"] == 1 and report["failed_batches"] == 0
+    finally:
+        conn.close()
