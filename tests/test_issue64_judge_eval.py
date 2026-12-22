@@ -6,6 +6,7 @@ import tempfile
 import pytest
 
 from baize.core.scratchpad import ScratchpadManager
+from baize.intelligence.batch_judge import _VERIFY_PROMPT
 from baize.intelligence.judge_eval import _samples, evaluate, export_dataset, rescore, score_trial, write_private_json
 from baize.storage.db import init_db
 
@@ -34,6 +35,8 @@ class _Echo:
     def chat(self, system, user):
         if self.broken:
             return "not JSON"
+        if system == _VERIFY_PROMPT:
+            return json.dumps([{"id": row["id"], "verified": True} for row in json.loads(user)])
         values = []
         for row in json.loads(user):
             expected = self.rows[row["id"]]
@@ -72,6 +75,7 @@ def test_activation_requires_review_and_all_trials_pass():
     assert all(trial["phase_accuracy"] == 1 for trial in report["trials"])
     assert all(trial["clear"] == {"total": 50, "correct": 50, "accuracy": 1} for trial in report["trials"])
     assert all(trial["boundary"] == {"total": 0, "accepted": 0, "accuracy": None} for trial in report["trials"])
+    assert all(trial["verify_calls"] == 5 and trial["verify_downgraded"] == 0 for trial in report["trials"])
     data["annotation"]["status"] = "unreviewed"
     unreviewed = evaluate(data, _Echo(data))
     assert unreviewed["judge_gate_passed"] is False
@@ -158,6 +162,28 @@ def test_clear_accuracy_below_95_percent_still_blocks():
     assert report["blockers"] == ["尚未证明每轮明确项相态准确率均达到 95%"]
 
 
+def test_rescore_replays_verification_downgrades_and_counts():
+    data = _dataset()
+
+    class DowngradeAuthorities(_Echo):
+        def chat(self, system, user):
+            if system == _VERIFY_PROMPT:
+                return json.dumps([
+                    {"id": row["id"], "verified": False, "phase": "exploration"}
+                    for row in json.loads(user)
+                ])
+            return super().chat(system, user)
+
+    captured = evaluate(data, DowngradeAuthorities(data))
+    replay = rescore(data, captured)
+
+    assert replay["prediction_source"] == "captured; no model calls"
+    for trial, original in zip(replay["trials"], captured["trials"]):
+        assert trial["predictions"] == original["predictions"]
+        assert trial["verify_calls"] == original["verify_calls"] == 5
+        assert trial["verify_downgraded"] == original["verify_downgraded"] == 10
+
+
 def test_annotation_digest_includes_accepted_phases():
     data = _dataset()
     original = evaluate(data, _Echo(data))
@@ -221,6 +247,9 @@ def test_rescore_reuses_predictions_but_rejects_changed_samples_or_protocol():
     assert replay["prediction_source"] == "captured; no model calls"
     for trial, original in zip(replay["trials"], captured["trials"]):
         assert trial["predictions"] == original["predictions"]
+        assert trial["verify_calls"] == original["verify_calls"]
+        assert trial["verify_downgraded"] == original["verify_downgraded"]
+        assert trial["model_calls"] == original["model_calls"]
     data["samples"][0]["accepted_phases"] = [data["samples"][0]["expected_phase"], "exploration"]
     replay_with_boundary = rescore(data, captured)
     assert replay_with_boundary["trials"][0]["boundary"]["total"] == 1

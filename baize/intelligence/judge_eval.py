@@ -11,12 +11,34 @@ from typing import Any, Dict, List, Optional
 
 from baize.core.scratchpad import validate_timestamp
 from baize.intelligence.batch_judge import (
-    APPROVAL_CONFIDENCE_GATE, BATCH_SIZE, MAX_TEXT_CHARS, _SYSTEM_PROMPT, BatchJudgeRunner,
+    APPROVAL_CONFIDENCE_GATE, BATCH_SIZE, MAX_TEXT_CHARS, _SYSTEM_PROMPT, _VERIFY_PROMPT,
+    BatchJudgeRunner,
 )
 from baize.intelligence.phase_detector import PHASE_CATEGORY, OpenAICompatClient, llm_settings_from_env
 
 KINDS = {"decision", "fact", "plan", "chitchat", "config"}
 AUTHORITY_PHASES = {"decision_approved", "rejection"}
+
+
+class _RecordingClient:
+    def __init__(self, client: Any):
+        self.client = client
+        self.model = getattr(client, "model", None)
+        self.calls: List[Dict[str, Any]] = []
+
+    def chat(self, system: str, user: str) -> str:
+        kind = "verify" if system == _VERIFY_PROMPT else "judge"
+        try:
+            response = self.client.chat(system, user)
+        except Exception as error:
+            self.calls.append({"kind": kind, "error_type": type(error).__name__})
+            raise
+        try:
+            parsed = json.loads(response)
+            self.calls.append({"kind": kind, "response": parsed})
+        except (TypeError, json.JSONDecodeError):
+            self.calls.append({"kind": kind, "invalid_json": True})
+        return response
 
 
 def export_dataset(db_path: str, after_date: str, before_date: str, limit: int = 100, seed: int = 20261026) -> Dict[str, Any]:
@@ -142,6 +164,10 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
     trials = []
     baseline: Optional[Dict[int, str]] = None
     for index in range(repeats):
+        recorder = _RecordingClient(llm_client)
+        runner.llm_client = recorder
+        runner.verify_calls = 0
+        runner.verify_downgraded = 0
         batches = runner._slice([
             {"id": row["id"], "session_id": row.get("session_id"), "raw_text": row["text"]}
             for row in samples
@@ -174,6 +200,9 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
             **score_trial(samples, predictions), "phase_agreement_with_base": agreement,
             "agreement_compared_count": len(common),
             "failed_batches": failures, "predictions": predictions,
+            "verify_calls": runner.verify_calls,
+            "verify_downgraded": runner.verify_downgraded,
+            "model_calls": recorder.calls,
         })
         if baseline is None:
             baseline = phases
@@ -207,6 +236,7 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
         "protocol": {
             "batch_size": BATCH_SIZE, "max_text_chars": MAX_TEXT_CHARS, "seed": seed,
             "prompt_sha256": hashlib.sha256(_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+            "verify_prompt_sha256": hashlib.sha256(_VERIFY_PROMPT.encode("utf-8")).hexdigest(),
         },
         "sample_count": len(samples), "dataset_sha256": _sample_digest(samples),
         "annotation_sha256": hashlib.sha256(labels).hexdigest(),
@@ -224,27 +254,36 @@ def rescore(dataset: Dict[str, Any], captured: Dict[str, Any]) -> Dict[str, Any]
     expected = {
         "batch_size": BATCH_SIZE, "max_text_chars": MAX_TEXT_CHARS,
         "prompt_sha256": hashlib.sha256(_SYSTEM_PROMPT.encode("utf-8")).hexdigest(),
+        "verify_prompt_sha256": hashlib.sha256(_VERIFY_PROMPT.encode("utf-8")).hexdigest(),
     }
     if any(protocol.get(key) != value for key, value in expected.items()):
         raise ValueError("判研协议已变化,需要重新实测")
     trials = captured.get("trials") or []
     if not trials:
         raise ValueError("缺少逐轮预测")
-    batch_count = len(BatchJudgeRunner(None, None)._slice([
-        {"id": row["id"], "session_id": row.get("session_id")} for row in samples
-    ]))
-
     class Replay:
         model = captured.get("model")
-        calls = 0
+
+        def __init__(self, calls):
+            self.records = calls
+            self.position = 0
 
         def chat(self, system, user):
-            trial = trials[self.calls // batch_count]
-            self.calls += 1
-            by_id = {row["id"]: row for row in trial["predictions"]}
-            return json.dumps([by_id[row["id"]] for row in json.loads(user) if row["id"] in by_id])
+            if self.position >= len(self.records):
+                raise ValueError("捕获结果缺少模型调用")
+            record = self.records[self.position]
+            self.position += 1
+            expected_kind = "verify" if system == _VERIFY_PROMPT else "judge"
+            if record.get("kind") != expected_kind:
+                raise ValueError("捕获的模型调用顺序与判研协议不一致")
+            if "error_type" in record:
+                raise RuntimeError("captured model call failed")
+            if record.get("invalid_json"):
+                return "invalid captured JSON"
+            return json.dumps(record.get("response"), ensure_ascii=False)
 
-    report = evaluate(dataset, Replay(), repeats=len(trials), seed=protocol["seed"])
+    replay_records = [call for trial in trials for call in trial.get("model_calls", [])]
+    report = evaluate(dataset, Replay(replay_records), repeats=len(trials), seed=protocol["seed"])
     report["prediction_source"] = "captured; no model calls"
     report["captured_at"] = captured.get("created_at")
     return report

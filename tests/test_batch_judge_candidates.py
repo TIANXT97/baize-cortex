@@ -81,12 +81,17 @@ def test_batch_judge_confidence_gates_and_candidate_channels():
                 ]
             finally:
                 del os.environ["CORTEX_BATCH_JUDGE"]
-            llm = _QueueLLM(["[" + ",".join([
-                _verdict(ids[0], "decision_approved", 0.03, 0.99),
-                _verdict(ids[1], "decision_approved", 0.36, 0.60),
-                _verdict(ids[2], "exploration", 0.98, 0.5),
-                _verdict(ids[3], "chitchat", 0.01, 0.9),
-            ]) + "]", "[" + _verdict(ids[4], "rejection", 0.96, 0.99) + "]"])
+            llm = _QueueLLM([
+                "[" + ",".join([
+                    _verdict(ids[0], "decision_approved", 0.03, 0.99),
+                    _verdict(ids[1], "decision_approved", 0.36, 0.60),
+                    _verdict(ids[2], "exploration", 0.98, 0.5),
+                    _verdict(ids[3], "chitchat", 0.01, 0.9),
+                ]) + "]",
+                json.dumps([{"id": ids[0], "verified": True}]),
+                "[" + _verdict(ids[4], "rejection", 0.96, 0.99) + "]",
+                json.dumps([{"id": ids[4], "verified": True}]),
+            ])
             report = BatchJudgeRunner(conn, llm, batch_size=4).run()
 
             assert report["approved"] == 1 and report["rejected"] == 1
