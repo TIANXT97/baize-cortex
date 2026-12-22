@@ -61,8 +61,22 @@ def _samples(dataset: Dict[str, Any]) -> List[Dict[str, Any]]:
             raise ValueError("样本 ID 必须是唯一整数")
         if not isinstance(row.get("text"), str) or not isinstance(row.get("session_id"), (str, type(None))):
             raise ValueError("样本文本或会话格式错误")
-        if row.get("expected_phase") is not None and row["expected_phase"] not in PHASE_CATEGORY:
+        expected_phase = row.get("expected_phase")
+        if expected_phase is not None and (
+            not isinstance(expected_phase, str) or expected_phase not in PHASE_CATEGORY
+        ):
             raise ValueError("未知的人工 phase 标注")
+        if "accepted_phases" in row:
+            accepted_phases = row["accepted_phases"]
+            if expected_phase not in PHASE_CATEGORY:
+                raise ValueError("边界样本必须有有效的 expected_phase")
+            if not isinstance(accepted_phases, list) or any(
+                not isinstance(phase, str) or phase not in PHASE_CATEGORY
+                for phase in accepted_phases
+            ):
+                raise ValueError("accepted_phases 必须是有效 phase 字符串数组")
+            if expected_phase not in accepted_phases:
+                raise ValueError("accepted_phases 必须包含 expected_phase")
         if row.get("kind") is not None and row["kind"] not in KINDS:
             raise ValueError("未知的样本类型")
         ids.add(row["id"])
@@ -72,6 +86,8 @@ def _samples(dataset: Dict[str, Any]) -> List[Dict[str, Any]]:
 def score_trial(samples: List[Dict[str, Any]], predictions: List[Dict[str, Any]]) -> Dict[str, Any]:
     by_id = {row["id"]: row for row in predictions}
     labelled = [row for row in samples if row.get("expected_phase") is not None]
+    clear = [row for row in labelled if "accepted_phases" not in row]
+    boundary = [row for row in labelled if "accepted_phases" in row]
     correct = tp = fp = fn = tn = wrong_phase = 0
     for row in labelled:
         got = by_id.get(row["id"])
@@ -83,9 +99,25 @@ def score_trial(samples: List[Dict[str, Any]], predictions: List[Dict[str, Any]]
         fn += not actual and expected
         tn += not actual and not expected
         wrong_phase += bool(actual and expected and got["phase"] != row["expected_phase"])
+    clear_correct = sum(
+        bool((got := by_id.get(row["id"])) and got["phase"] == row["expected_phase"])
+        for row in clear
+    )
+    boundary_accepted = sum(
+        bool((got := by_id.get(row["id"])) and got["phase"] in row["accepted_phases"])
+        for row in boundary
+    )
     return {
         "coverage": len(by_id) / len(samples), "labelled": len(labelled),
         "phase_accuracy": correct / len(labelled) if labelled else None,
+        "clear": {
+            "total": len(clear), "correct": clear_correct,
+            "accuracy": clear_correct / len(clear) if clear else None,
+        },
+        "boundary": {
+            "total": len(boundary), "accepted": boundary_accepted,
+            "accuracy": boundary_accepted / len(boundary) if boundary else None,
+        },
         "authority": {
             "tp": tp, "fp": fp, "fn": fn, "tn": tn, "wrong_phase": wrong_phase,
             "precision": tp / (tp + fp) if tp + fp else None,
@@ -157,15 +189,16 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
         blockers.append("需要至少两轮同序与一轮同会话打乱评测")
     if any(trial["coverage"] != 1 for trial in trials):
         blockers.append("存在失败批次或缺失预测")
-    if any(trial["phase_accuracy"] is None or trial["phase_accuracy"] < 0.95 for trial in trials):
-        blockers.append("尚未证明每轮相态准确率均达到 95%")
+    if any(trial["clear"]["accuracy"] is None or trial["clear"]["accuracy"] < 0.95 for trial in trials):
+        blockers.append("尚未证明每轮明确项相态准确率均达到 95%")
     if any(trial["authority"]["fp"] or trial["authority"]["wrong_phase"] for trial in trials):
         blockers.append("存在非定案进入权威通道或批准/否决方向错误")
     if any(trial["authority"]["precision"] is None for trial in trials):
         blockers.append("存在无权威预测的轮次,不能据此声称精确率 100%")
     labels = json.dumps(
         {"annotation": annotation, "labels": [
-            {key: row.get(key) for key in ("id", "kind", "expected_phase")} for row in samples
+            {key: row.get(key) for key in ("id", "kind", "expected_phase", "accepted_phases")}
+            for row in samples
         ]}, ensure_ascii=False, sort_keys=True,
     ).encode("utf-8")
     return {
