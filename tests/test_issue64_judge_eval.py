@@ -72,6 +72,7 @@ def test_activation_requires_review_and_all_trials_pass():
     data = _dataset()
     report = evaluate(data, _Echo(data))
     assert report["judge_gate_passed"] is True and report["blockers"] == []
+    assert report["authority_pooled"] == {"tp": 30, "fp": 0, "precision": 1.0}
     assert all(trial["phase_accuracy"] == 1 for trial in report["trials"])
     assert all(trial["clear"] == {"total": 50, "correct": 50, "accuracy": 1} for trial in report["trials"])
     assert all(trial["boundary"] == {"total": 0, "accepted": 0, "accuracy": None} for trial in report["trials"])
@@ -85,6 +86,7 @@ def test_activation_requires_review_and_all_trials_pass():
     contaminated = evaluate(data, _Echo(data, bad_plan=True))
     assert contaminated["judge_gate_passed"] is False
     assert all(trial["authority"]["fp"] == 10 for trial in contaminated["trials"])
+    assert contaminated["authority_pooled"]["fp"] == 30
     assert any("权威通道" in blocker for blocker in contaminated["blockers"])
 
 
@@ -182,6 +184,54 @@ def test_rescore_replays_verification_downgrades_and_counts():
         assert trial["predictions"] == original["predictions"]
         assert trial["verify_calls"] == original["verify_calls"] == 5
         assert trial["verify_downgraded"] == original["verify_downgraded"] == 10
+
+
+def test_pooled_authority_precision_allows_none_in_one_round_when_other_rounds_have_tp():
+    data = _dataset()
+
+    class FirstRoundHasNoAuthorityPredictions(_Echo):
+        judge_batches = 0
+
+        def chat(self, system, user):
+            response = super().chat(system, user)
+            if system == _VERIFY_PROMPT:
+                return response
+            self.judge_batches += 1
+            if self.judge_batches <= 5:
+                values = json.loads(response)
+                for value in values:
+                    if value["phase"] in {"decision_approved", "rejection"}:
+                        value["confidence"] = 0.5
+                return json.dumps(values)
+            return response
+
+    report = evaluate(data, FirstRoundHasNoAuthorityPredictions(data))
+
+    assert report["judge_gate_passed"] is True
+    assert report["trials"][0]["authority"]["precision"] is None
+    assert report["authority_pooled"] == {"tp": 20, "fp": 0, "precision": 1.0}
+    assert not any("全部轮次都没有权威预测" in blocker for blocker in report["blockers"])
+
+
+def test_pooled_authority_precision_blocks_when_all_rounds_have_zero_tp():
+    data = _dataset()
+
+    class NoAuthorityPredictions(_Echo):
+        def chat(self, system, user):
+            response = super().chat(system, user)
+            if system == _VERIFY_PROMPT:
+                return response
+            values = json.loads(response)
+            for value in values:
+                if value["phase"] in {"decision_approved", "rejection"}:
+                    value["confidence"] = 0.5
+            return json.dumps(values)
+
+    report = evaluate(data, NoAuthorityPredictions(data))
+
+    assert report["judge_gate_passed"] is False
+    assert report["authority_pooled"] == {"tp": 0, "fp": 0, "precision": None}
+    assert "全部轮次都没有权威预测,不能据此声称精确率 100%" in report["blockers"]
 
 
 def test_annotation_digest_includes_accepted_phases():
