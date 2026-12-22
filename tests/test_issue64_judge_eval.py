@@ -3,8 +3,10 @@ import json
 import os
 import tempfile
 
+import pytest
+
 from baize.core.scratchpad import ScratchpadManager
-from baize.intelligence.judge_eval import evaluate, export_dataset, rescore, write_private_json
+from baize.intelligence.judge_eval import _samples, evaluate, export_dataset, rescore, score_trial, write_private_json
 from baize.storage.db import init_db
 
 
@@ -68,6 +70,8 @@ def test_activation_requires_review_and_all_trials_pass():
     report = evaluate(data, _Echo(data))
     assert report["judge_gate_passed"] is True and report["blockers"] == []
     assert all(trial["phase_accuracy"] == 1 for trial in report["trials"])
+    assert all(trial["clear"] == {"total": 50, "correct": 50, "accuracy": 1} for trial in report["trials"])
+    assert all(trial["boundary"] == {"total": 0, "accepted": 0, "accuracy": None} for trial in report["trials"])
     data["annotation"]["status"] = "unreviewed"
     unreviewed = evaluate(data, _Echo(data))
     assert unreviewed["judge_gate_passed"] is False
@@ -77,6 +81,91 @@ def test_activation_requires_review_and_all_trials_pass():
     contaminated = evaluate(data, _Echo(data, bad_plan=True))
     assert contaminated["judge_gate_passed"] is False
     assert all(trial["authority"]["fp"] == 10 for trial in contaminated["trials"])
+    assert any("权威通道" in blocker for blocker in contaminated["blockers"])
+
+
+@pytest.mark.parametrize("row", [
+    {"id": 1, "session_id": "s0", "text": "缺 expected_phase", "accepted_phases": ["exploration"]},
+    {"id": 1, "session_id": "s0", "text": "未知 phase", "expected_phase": "exploration",
+     "accepted_phases": ["exploration", "future_phase"]},
+    {"id": 1, "session_id": "s0", "text": "未包含 expected_phase", "expected_phase": "exploration",
+     "accepted_phases": ["chitchat"]},
+    {"id": 1, "session_id": "s0", "text": "不是数组", "expected_phase": "exploration",
+     "accepted_phases": "exploration"},
+])
+def test_accepted_phases_must_be_valid_and_contain_expected_phase(row):
+    with pytest.raises(ValueError):
+        _samples({"samples": [row]})
+
+
+def test_score_trial_reports_clear_and_boundary_metrics():
+    samples = [
+        {"id": 1, "expected_phase": "exploration"},
+        {"id": 2, "expected_phase": "chitchat"},
+        {"id": 3, "expected_phase": "chitchat", "accepted_phases": ["chitchat", "exploration"]},
+        {"id": 4, "expected_phase": "chitchat", "accepted_phases": ["chitchat"]},
+    ]
+    predictions = [
+        {"id": 1, "phase": "exploration", "confidence": 0.5},
+        {"id": 2, "phase": "exploration", "confidence": 0.5},
+        {"id": 3, "phase": "exploration", "confidence": 0.5},
+        {"id": 4, "phase": "exploration", "confidence": 0.5},
+    ]
+    result = score_trial(samples, predictions)
+    assert result["phase_accuracy"] == 0.25
+    assert result["clear"] == {"total": 2, "correct": 1, "accuracy": 0.5}
+    assert result["boundary"] == {"total": 2, "accepted": 1, "accuracy": 0.5}
+
+
+def test_boundary_alternatives_do_not_block_clear_accuracy_gate():
+    data = _dataset()
+    boundary_ids = set()
+    for row in data["samples"]:
+        if row["expected_phase"] == "chitchat" and len(boundary_ids) < 13:
+            row["accepted_phases"] = ["chitchat", "exploration"]
+            boundary_ids.add(row["id"])
+
+    class AcceptedBoundaryAlternative(_Echo):
+        def chat(self, system, user):
+            values = json.loads(super().chat(system, user))
+            for value in values:
+                if value["id"] in boundary_ids:
+                    value["phase"] = "exploration"
+            return json.dumps(values)
+
+    report = evaluate(data, AcceptedBoundaryAlternative(data))
+    assert report["judge_gate_passed"] is True
+    assert all(trial["phase_accuracy"] == 0.74 for trial in report["trials"])
+    assert all(trial["clear"] == {"total": 37, "correct": 37, "accuracy": 1} for trial in report["trials"])
+    assert all(trial["boundary"] == {"total": 13, "accepted": 13, "accuracy": 1} for trial in report["trials"])
+
+
+def test_clear_accuracy_below_95_percent_still_blocks():
+    data = _dataset()
+    wrong_ids = set(sorted(row["id"] for row in data["samples"] if row["expected_phase"] == "exploration")[:3])
+
+    class ClearErrors(_Echo):
+        def chat(self, system, user):
+            values = json.loads(super().chat(system, user))
+            for value in values:
+                if value["id"] in wrong_ids:
+                    value["phase"] = "chitchat"
+            return json.dumps(values)
+
+    report = evaluate(data, ClearErrors(data))
+    assert report["judge_gate_passed"] is False
+    assert all(trial["clear"] == {"total": 50, "correct": 47, "accuracy": 0.94} for trial in report["trials"])
+    assert report["blockers"] == ["尚未证明每轮明确项相态准确率均达到 95%"]
+
+
+def test_annotation_digest_includes_accepted_phases():
+    data = _dataset()
+    original = evaluate(data, _Echo(data))
+    row = data["samples"][0]
+    row["accepted_phases"] = [row["expected_phase"], "exploration"]
+    updated = evaluate(data, _Echo(data))
+    assert updated["dataset_sha256"] == original["dataset_sha256"]
+    assert updated["annotation_sha256"] != original["annotation_sha256"]
 
 
 def test_failed_batches_stay_in_denominator_and_do_not_claim_perfect_precision():
@@ -132,6 +221,9 @@ def test_rescore_reuses_predictions_but_rejects_changed_samples_or_protocol():
     assert replay["prediction_source"] == "captured; no model calls"
     for trial, original in zip(replay["trials"], captured["trials"]):
         assert trial["predictions"] == original["predictions"]
+    data["samples"][0]["accepted_phases"] = [data["samples"][0]["expected_phase"], "exploration"]
+    replay_with_boundary = rescore(data, captured)
+    assert replay_with_boundary["trials"][0]["boundary"]["total"] == 1
     data["samples"][0]["text"] += "changed"
     try:
         rescore(data, captured)
