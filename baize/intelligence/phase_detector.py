@@ -135,7 +135,7 @@ class PhaseDetector:
         openjev_key: Optional[str] = None,
         proxy: Optional[str] = None,
         timeout: float = 5.0,
-        drex_model: str = "drex-max",
+        drex_model: str = "drex-max-v2",
         openjev_model: str = "openjev-latest",
         breaker_ttl: float = _AUTH_FAILURE_TTL,
         clock: Optional[Callable[[], float]] = None,
