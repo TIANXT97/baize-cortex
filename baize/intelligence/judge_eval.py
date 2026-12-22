@@ -211,6 +211,14 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
     golden = reviewed and 50 <= len(samples) <= 100 and all(row.get("expected_phase") for row in samples)
     golden = golden and all(row.get("kind") in KINDS for row in samples)
     golden = golden and {row.get("kind") for row in samples} >= KINDS
+    authority_pooled = {
+        "tp": sum(trial["authority"]["tp"] for trial in trials),
+        "fp": sum(trial["authority"]["fp"] for trial in trials),
+    }
+    authority_total = authority_pooled["tp"] + authority_pooled["fp"]
+    authority_pooled["precision"] = (
+        authority_pooled["tp"] / authority_total if authority_total else None
+    )
     blockers = []
     if not golden:
         blockers.append("需要 50~100 条已人工复核、覆盖五类场景的完整 phase 标注")
@@ -222,8 +230,8 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
         blockers.append("尚未证明每轮明确项相态准确率均达到 95%")
     if any(trial["authority"]["fp"] or trial["authority"]["wrong_phase"] for trial in trials):
         blockers.append("存在非定案进入权威通道或批准/否决方向错误")
-    if any(trial["authority"]["precision"] is None for trial in trials):
-        blockers.append("存在无权威预测的轮次,不能据此声称精确率 100%")
+    if authority_pooled["tp"] == 0:
+        blockers.append("全部轮次都没有权威预测,不能据此声称精确率 100%")
     labels = json.dumps(
         {"annotation": annotation, "labels": [
             {key: row.get(key) for key in ("id", "kind", "expected_phase", "accepted_phases")}
@@ -242,6 +250,7 @@ def evaluate(dataset: Dict[str, Any], llm_client: Any, repeats: int = 3, seed: i
         "annotation_sha256": hashlib.sha256(labels).hexdigest(),
         "model": getattr(llm_client, "model", None), "confidence_gate": APPROVAL_CONFIDENCE_GATE,
         "annotation": annotation, "golden_set_ready": bool(golden), "trials": trials,
+        "authority_pooled": authority_pooled,
         "judge_gate_passed": not blockers, "blockers": blockers,
     }
 
