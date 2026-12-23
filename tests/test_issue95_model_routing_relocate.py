@@ -185,16 +185,17 @@ def test_log_mode_and_garbage_gate_values_only_record_would_route():
                 conn.close()
 
 
-def test_anchor_and_name_winners_never_call_the_model():
+def test_anchor_bypasses_model_but_name_winner_requires_it():
     with tempfile.TemporaryDirectory() as d:
-        llm = _FnLLM(lambda system, user: (_ for _ in ()).throw(AssertionError("不该调模型")))
+        llm = _picks(BETA)
         conn, sp, living, consolidator = _env(d, llm_client=llm)
         try:
             anchored = _add(sp, "proj:alpha_hub 的锚点事实,没有别的卡名")
             named = _add(sp, "ZetaPanel 的升级走脚本,升级前先备份。")
             report = _run(consolidator, "apply")
-            assert _item(report, anchored)["via"] == "anchor" and _item(report, named)["via"] == "name"
-            assert llm.calls == [] and report["routing"]["summary"]["model_calls"] == 0
+            assert _item(report, anchored)["via"] == "anchor" and _item(report, named)["via"] == "model"
+            assert len(llm.calls) == 1 and report["routing"]["summary"]["model_calls"] == 1
+            assert "ZetaPanel 的升级" in llm.calls[0][1] and "锚点事实" not in llm.calls[0][1]
         finally:
             conn.close()
 
