@@ -280,15 +280,18 @@ def test_unknown_anchor_still_runs_the_question_rule():
 
 
 @_isolated
-def test_quoted_question_in_unanchored_fact_routes_by_name():
+def test_quoted_question_in_unanchored_fact_routes_after_model_confirmation():
     for mode in MODES:
         with tempfile.TemporaryDirectory() as d:
-            conn, sp, living, consolidator = _env(d)
+            text = "AlphaHub 的复验,评审里引了「在?」和「OK了?」,结论已定"
+            llm = _QueueLLM([json.dumps({"entity": ALPHA})])
+            conn, sp, living, consolidator = _env(d, llm=llm)
             try:
-                a = _add(sp, "AlphaHub 的复验,评审里引了「在?」和「OK了?」,结论已定")
+                a = _add(sp, text)
                 report = _run(consolidator, mode)
                 item = _item(report, a)
-                assert item["via"] == "name" and item["target"] == ALPHA, (mode, item)
+                assert item["via"] == "model" and item["target"] == ALPHA, (mode, item)
+                assert len(llm.calls) == 1
                 assert item["decision"] == ("would_route" if mode == "log" else "written")
             finally:
                 conn.close()

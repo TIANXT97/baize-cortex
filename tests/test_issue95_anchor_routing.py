@@ -102,46 +102,49 @@ def _run(consolidator, mode, **kwargs):
         return consolidator.run_consolidation(**kwargs)
 
 
-def _assert_name_routed(text, target, session_label):
-    """无锚点、靠名字匹配到 target:log 只记 would_route 且留热表;apply 写卡、折叠、不碰 general。"""
+def _assert_model_confirmed(text, target, session_label):
+    """无锚点的明确主体经 System 2 确认后,log 只记建议,apply 写卡。"""
     for mode in MODES:
         with tempfile.TemporaryDirectory() as d:
-            conn, sp, living, consolidator = _env(d)
+            llm = _QueueLLM([json.dumps({"entity": target})])
+            conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
                 lid = _add(sp, text)
                 report = _run(consolidator, mode)
                 item = _item(report, lid)
-                assert item["via"] == "name" and item["target"] == target, (session_label, mode, item)
-                assert living.get_state(GENERAL) is None, (session_label, mode)
+                assert item["via"] == "model" and item["target"] == target, (session_label, mode, item)
+                assert item["name_result"] == "candidate" and item["scores"], (session_label, item)
+                assert len(llm.calls) == 1 and living.get_state(GENERAL) is None
                 other = ALPHA if target == BETA else BETA
-                assert _facts(living, other) == [], (session_label, mode)
+                assert _facts(living, other) == []
                 if mode == "log":
-                    assert item["decision"] == "would_route", (session_label, item)
+                    assert item["decision"] == "would_route"
                     assert report["routing"]["mode"] == "log"
                     assert report["archived_logs"] == 0 and report["updated_states"] == []
-                    assert _hot(conn) == [lid] and _facts(living, target) == []
-                    assert [s["kind"] for s in report["skipped_explicit"]] == ["deferred"]
+                    assert _hot(conn) == [lid]
+                    assert _facts(living, target) == []
+                    assert [item["kind"] for item in report["skipped_explicit"]] == ["deferred"]
                 else:
-                    assert item["decision"] == "written", (session_label, item)
+                    assert item["decision"] == "written"
                     assert report["routing"]["mode"] == "apply"
                     assert report["archived_logs"] == 1 and report["updated_states"] == [target]
                     assert _hot(conn) == []
                     stored = _facts(living, target)
-                    assert [f["id"] for f in stored] == [lid] and stored[0]["routed_by"] == "name"
+                    assert [fact["id"] for fact in stored] == [lid] and stored[0]["routed_by"] == "model"
             finally:
                 conn.close()
 
 
 # ---------- A 组:已经进了 general_decisions 的样例 ----------
 
-def test_sample_517_incidental_reserved_name_is_not_an_anchor_and_name_routes():
+def test_sample_517_incidental_reserved_name_needs_system2():
     text = "复验结果:倒进 proj:general_decisions 的命中从 20 条降到 0 条。阿尔法枢纽服务 的召回分布前后对比如下。"
     assert leading_anchor(text) is None and parse_anchor(text) is None
-    _assert_name_routed(text, ALPHA, "517")
+    _assert_model_confirmed(text, ALPHA, "517")
 
 
-def test_sample_522_anchorless_routes_by_name():
-    _assert_name_routed("三个外部模型的现状:白天判定、模糊区复核、夜间模型。AlphaHub 的配置里只有夜间一项在用。", ALPHA, "522")
+def test_sample_522_anchorless_needs_system2():
+    _assert_model_confirmed("三个外部模型的现状:白天判定、模糊区复核、夜间模型。AlphaHub 的配置里只有夜间一项在用。", ALPHA, "522")
 
 
 def test_sample_533_no_matching_card_stays_pending_never_general():
@@ -165,14 +168,14 @@ def test_sample_533_no_matching_card_stays_pending_never_general():
 
 # ---------- B 组:靠别名 ZetaPanel 归 BETA ----------
 
-def test_sample_544_deployment_fact_routes_to_beta_by_alias():
-    _assert_name_routed(
+def test_sample_544_deployment_fact_needs_system2():
+    _assert_model_confirmed(
         "ZetaPanel 在本机部署:服务、目录、升级方式。ZetaPanel 升级走脚本,AlphaHub 不受影响。", BETA, "544"
     )
 
 
-def test_sample_550_panel_credential_fact_routes_to_beta_by_alias():
-    _assert_name_routed("ZetaPanel 面板口令已改,与路由网关的对接收口到同一份配置。", BETA, "550")
+def test_sample_550_panel_credential_fact_needs_system2():
+    _assert_model_confirmed("ZetaPanel 面板口令已改,与路由网关的对接收口到同一份配置。", BETA, "550")
 
 
 def test_sample_559_close_scores_stay_pending_in_both_modes():
@@ -197,36 +200,36 @@ def test_sample_559_close_scores_stay_pending_in_both_modes():
                 conn.close()
 
 
-def test_sample_559_dominant_alias_still_routes_when_other_card_is_only_a_passing_mention():
-    _assert_name_routed(
+def test_sample_559_dominant_alias_needs_system2():
+    _assert_model_confirmed(
         "ZetaPanel 端口发布后写操作被拒,根因是来源检查;ZetaPanel 修法见下;AlphaHub 同机但不受影响。", BETA, "559-dominant"
     )
 
 
-def test_sample_566_end_to_end_link_routes_to_beta_by_alias():
-    _assert_name_routed(
+def test_sample_566_end_to_end_link_needs_system2():
+    _assert_model_confirmed(
         "ZetaPanel 与路由链路端到端打通:ZetaPanel 的模型出口、ZetaPanel 的凭据收口都已验证。", BETA, "566"
     )
 
 
 # ---------- C 组:被问号规则误跳的样例 ----------
 
-def test_sample_214_sql_placeholders_no_longer_skip_the_fact():
+def test_sample_214_sql_placeholders_need_system2():
     text = "AlphaHub 召回收口修复上线:查询改成 WHERE session_id = ? AND created_at > ? 两层,服务重启后生效。"
     assert not is_exploratory(text)
-    _assert_name_routed(text, ALPHA, "214")
+    _assert_model_confirmed(text, ALPHA, "214")
 
 
-def test_sample_547_url_query_parameters_no_longer_skip_the_fact():
+def test_sample_547_url_query_parameters_need_system2():
     text = "ZetaPanel 对接配置:面板地址 https://panel.example/status?force=1 ,健康检查 /panel-status?host=&port= 返回空。"
     assert not is_exploratory(text)
-    _assert_name_routed(text, BETA, "547")
+    _assert_model_confirmed(text, BETA, "547")
 
 
-def test_sample_573_bare_query_string_no_longer_skips_the_fact():
+def test_sample_573_bare_query_string_needs_system2():
     text = "ZetaPanel 面板提示网关未连通的根因是探活地址 /health?host=&port= 写错,改正后恢复。"
     assert not is_exploratory(text)
-    _assert_name_routed(text, BETA, "573")
+    _assert_model_confirmed(text, BETA, "573")
 
 
 # ---------- D 组:对照样例,行为不变 ----------
@@ -234,7 +237,8 @@ def test_sample_573_bare_query_string_no_longer_skips_the_fact():
 def test_sample_514_superseded_fact_keeps_being_skipped_in_both_modes():
     for mode in MODES:
         with tempfile.TemporaryDirectory() as d:
-            conn, sp, living, consolidator = _env(d)
+            llm = _QueueLLM([json.dumps({"entity": ALPHA})])
+            conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
                 old = _add(sp, "AlphaHub 的复评记录:旧结论")
                 new = _add(sp, "AlphaHub 的复评记录:新结论,推翻旧结论")
@@ -301,7 +305,7 @@ def test_leading_reserved_anchor_is_rejected_and_never_written():
                 report = _run(consolidator, mode)
                 assert _item(report, lonely)["decision"] == "pending"
                 assert _item(report, lonely)["anchor"] == "reserved_anchor"
-                assert _item(report, named)["target"] == ALPHA and _item(report, named)["via"] == "name"
+                assert _item(report, named)["decision"] == "pending" and _item(report, named)["reason"] == "no_system2"
                 assert _item(report, named)["anchor"] == "reserved_anchor"
                 assert living.get_state(GENERAL) is None
                 assert lonely in _hot(conn)
@@ -339,7 +343,8 @@ def test_gate_defaults_to_log_and_only_the_literal_apply_enables_writes():
     text = "ZetaPanel 的升级走脚本,ZetaPanel 的端口不变。"
     for value in (None, "Apply", "true", "applied"):
         with tempfile.TemporaryDirectory() as d:
-            conn, sp, living, consolidator = _env(d)
+            llm = _QueueLLM([json.dumps({"entity": BETA})])
+            conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
                 lid = _add(sp, text)
                 report = _run(consolidator, value)
@@ -351,7 +356,8 @@ def test_gate_defaults_to_log_and_only_the_literal_apply_enables_writes():
 
 def test_second_apply_run_is_idempotent():
     with tempfile.TemporaryDirectory() as d:
-        conn, sp, living, consolidator = _env(d)
+        llm = _QueueLLM([json.dumps({"entity": BETA})])
+        conn, sp, living, consolidator = _env(d, llm_client=llm)
         try:
             _add(sp, "ZetaPanel 的升级走脚本。")
             first = _run(consolidator, "apply")
@@ -571,7 +577,7 @@ def test_routing_report_is_present_on_every_return_branch():
             assert empty["routing"] == {
                 "mode": "log", "summary": empty["routing"]["summary"], "items": [], "card_suggestions": [],
             }
-            _add(sp, "ZetaPanel 的升级走脚本。")
+            _add(sp, "proj:beta_router 的升级走脚本。")
             assert _run(consolidator, "apply", dry_run=True)["routing"]["mode"] == "apply"
             assert consolidator._run_mutex.acquire(blocking=False)
             try:
@@ -586,7 +592,8 @@ def test_routing_report_is_present_on_every_return_branch():
 def test_dry_run_writes_nothing_and_reports_would_write_or_would_route():
     for mode, expected in (("apply", "would_write"), ("log", "would_route")):
         with tempfile.TemporaryDirectory() as d:
-            conn, sp, living, consolidator = _env(d)
+            llm = _QueueLLM([json.dumps({"entity": BETA})])
+            conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
                 lid = _add(sp, "ZetaPanel 的升级走脚本。")
                 anchored = _add(sp, "proj:alpha_hub 的锚点事实")
@@ -659,7 +666,11 @@ def test_card_changed_between_snapshot_and_commit_marks_item_deferred():
 def test_routed_facts_never_leak_into_group_recall_and_visibility_is_kept():
     marker = "独特标记乙丙丁"
     with tempfile.TemporaryDirectory() as d:
-        conn, sp, living, consolidator = _env(d)
+        llm = _QueueLLM([
+            json.dumps({"entity": ALPHA}),
+            json.dumps({"entity": BETA}),
+        ])
+        conn, sp, living, consolidator = _env(d, llm_client=llm)
         try:
             living.set_visibility(BETA, "group_ok")
             to_private = _add(sp, f"AlphaHub 的内部细节 {marker}甲")
@@ -738,7 +749,7 @@ def test_cli_dry_run_leaves_every_file_byte_for_byte_unchanged():
             decisions = {item["kind"] + ":" + item["decision"] for item in report["routing"]["items"]}
             assert "explicit:exploratory" in decisions and "explicit:pending" in decisions
             assert "explicit:would_write" in decisions
-            assert ("explicit:would_route" in decisions) == (mode == "log")
+            assert "explicit:would_route" not in decisions
             assert all(len(item["preview"]) <= 8 for item in report["routing"]["items"])
             assert f"routing={mode}" in err and "mode=dry-run" in err and os.path.abspath(db) in err
 
@@ -762,7 +773,7 @@ def test_cli_dry_run_works_on_a_backup_copy_of_a_live_wal_database():
         code, out, err = _cli(["--db", copy_path, "--dry-run", "--archive-dir", os.path.join(d, "arc")])
         assert code == 0, err
         assert _dir_state(d) == before
-        assert json.loads(out)["routing"]["summary"]["would_route"] == 1
+        assert json.loads(out)["routing"]["summary"]["would_route"] == 0
 
 
 def test_cli_refuses_databases_with_unmerged_wal_or_leftover_journal_without_touching_them():
@@ -827,7 +838,7 @@ def test_cli_default_run_still_executes_and_writes():
         assert code == 0, err
         report = json.loads(out)
         assert report["status"] == "ok" and report["archived_logs"] == 1 and report["updated_states"] == [ALPHA]
-        assert "mode=execute" in err and report["routing"]["summary"]["would_route"] == 1
+        assert "mode=execute" in err and report["routing"]["summary"]["would_route"] == 0
         conn = init_db(db)
         try:
             hot = [r[0] for r in conn.execute("SELECT raw_text FROM scratchpad_log ORDER BY id")]
@@ -857,7 +868,7 @@ def test_cli_subprocess_uses_only_the_env_it_is_given():
             report = json.loads(done.stdout)
             results[label] = (report["routing"]["mode"], report["routing"]["summary"]["would_route"])
             assert "llm=disabled" in done.stderr
-        assert results == {"unset": ("log", 1), "apply": ("apply", 0), "garbage": ("log", 1)}, results
+        assert results == {"unset": ("log", 0), "apply": ("apply", 0), "garbage": ("log", 0)}, results
         assert _dir_state(d) == before and sorted(os.listdir(d)) == ["x.db"]
 
 
