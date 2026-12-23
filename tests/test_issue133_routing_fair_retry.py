@@ -260,6 +260,151 @@ def test_archive_error_and_interrupt_roll_back_queue_and_release_worker():
         assert _schedule(conn)[pending][:2] == (1, "model_unknown")
 
 
+def test_card_changed_rotates_after_reopen_and_retries_fresh():
+    with fixture._env() as (conn, scratchpad, living, worker):
+        ids = _batch(conn, scratchpad)
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        conn.close()
+        rounds, states = [], []
+        for day in range(3):
+            with (closing(init_db(path)) as current, closing(init_db(path)) as other,
+                  mock.patch.object(fixture, "NOW", fixture.NOW + timedelta(days=day))):
+                llm = fixture._LLM()
+                decision = f"并发定案 {day}"
+
+                def change_card(system, user):
+                    if not llm.calls:
+                        other.execute("UPDATE living_states SET current_decision = ?, version = version + 1 "
+                                      "WHERE entity_id = ?", (decision, fixture.LIBRARY))
+                        other.commit()
+                    llm.calls.append((system, user))
+                    return llm.answer
+
+                llm.chat = change_card
+                active = DreamConsolidator(current, worker.archive_dir, llm)
+                report = active.run_consolidation()
+                assert report["archived_logs"] == 0 and not os.path.exists(worker.archive_dir)
+                assert report["routing"]["summary"]["pending_reasons"] == {"model_cap": 2}
+                assert report["routing"]["summary"]["deferred"] == 10
+                assert all(fixture._item(report, row)["reason"] == "card_changed" for row in _called(llm))
+                assert active.living.get_state(fixture.LIBRARY)["current_decision"] == decision
+                assert fixture._facts(active.living, fixture.LIBRARY) == []
+                rounds.append(_called(llm))
+                states.append(_schedule(current))
+        assert rounds[0] == ids[:10] and rounds[1][:2] == ids[10:], rounds
+        assert set(states[0]) == set(ids[:10]) and set(states[1]) == set(ids)
+        assert all(row[1] == "card_changed" for state in states for row in state.values())
+        assert [sum(row[0] for row in state.values()) for state in states] == [10, 20, 30]
+        with closing(init_db(path)) as current, mock.patch.object(fixture, "NOW", fixture.NOW + timedelta(days=2)):
+            fresh = fixture._LLM()
+            active = DreamConsolidator(current, worker.archive_dir, fresh)
+            assert active.run_consolidation()["archived_logs"] == 10
+            assert active.run_consolidation()["archived_logs"] == 2
+            assert sorted(_called(fresh)) == ids and not _schedule(current)
+            assert active.living.get_state(fixture.LIBRARY)["current_decision"] == decision
+            assert sorted(fact["id"] for fact in fixture._facts(active.living, fixture.LIBRARY)) == ids
+
+
+def test_conflict_does_not_inflate_the_next_failure_backoff():
+    llm = fixture._LLM()
+    with fixture._env(llm) as (conn, scratchpad, living, worker):
+        row = fixture._add(conn, scratchpad, fixture.SUBJECT)
+
+        def conflict(system, user):
+            with closing(init_db(conn.execute("PRAGMA database_list").fetchone()[2])) as other:
+                other.execute("UPDATE living_states SET version = version + 1 WHERE entity_id = ?", (fixture.LIBRARY,))
+                other.commit()
+            return llm.answer
+
+        with mock.patch.object(llm, "chat", side_effect=conflict):
+            assert fixture._item(worker.run_consolidation(), row)["reason"] == "card_changed"
+        llm.failure = True
+        start = fixture.NOW
+        for count, elapsed, due in ((2, 0, 6), (3, 6, 18)):
+            with mock.patch.object(fixture, "NOW", start + timedelta(hours=elapsed)):
+                assert fixture._item(worker.run_consolidation(), row)["reason"] == "model_failed"
+                expected = (start + timedelta(hours=due)).strftime(fixture.TIME_FORMAT)
+                assert _schedule(conn)[row] == (count, "model_failed", expected)
+
+
+def _archive_ids(report):
+    with gzip.open(report["archive_file"], "rt", encoding="utf-8") as archive:
+        return [json.loads(line)["id"] for line in archive]
+
+
+def test_same_timestamp_facts_and_archive_do_not_follow_call_order():
+    llm = fixture._LLM("")
+    with fixture._env(llm) as (conn, scratchpad, living, worker):
+        ids = _batch(conn, scratchpad)
+        worker.run_consolidation()
+        assert _called(llm) == ids[:10]
+        llm.answer = fixture._LLM().answer
+        with mock.patch.object(fixture, "NOW", fixture.NOW + timedelta(hours=7)):
+            report = worker.run_consolidation()
+        expected = ids[:8] + ids[10:]
+        assert _called(llm)[10:] == ids[10:] + ids[:8]
+        assert [row[0] for row in conn.execute("SELECT id FROM scratchpad_log ORDER BY id")] == ids[8:10]
+        assert set(_schedule(conn)) == set(ids[8:10])
+        facts = [fact["id"] for fact in fixture._facts(living, fixture.LIBRARY)]
+        assert (facts, _archive_ids(report)) == (expected, expected)
+
+
+def test_mixed_anchors_sort_only_new_facts_and_handle_non_string_dates():
+    llm = fixture._LLM(failure=True)
+    with fixture._env(llm) as (conn, scratchpad, living, worker):
+        fixture._add(conn, scratchpad, "proj:library 已有事实。")
+        worker.run_consolidation()
+        history = fixture._facts(living, fixture.LIBRARY)
+        old = fixture._add(conn, scratchpad, fixture.SUBJECT, age=4)
+        worker.run_consolidation()
+        recent = fixture._add(conn, scratchpad, "FileBox 新增约定。", age=1)
+        middle = fixture._add(conn, scratchpad, "proj:library 保持现状。", age=2)
+        tied = fixture._add(conn, scratchpad, "proj:library 同时新增。", age=1)
+        invalid = [fixture._add(conn, scratchpad, f"proj:library 异常日期{index}。", created_at=stamp)
+                   for index, stamp in enumerate((None, 1234, 1.5))]
+        llm.failure = False
+        with mock.patch.object(fixture, "NOW", fixture.NOW + timedelta(hours=7)):
+            before = _database(conn)
+            preview = worker.run_consolidation(dry_run=True)
+            assert _database(conn) == before
+            report = worker.run_consolidation()
+        expected = invalid + [old, middle, recent, tied]
+        assert "新增约定" in llm.calls[-2][1] and fixture.SUBJECT in llm.calls[-1][1]
+        assert preview["changes"][0]["folded_log_ids"] == expected
+        facts = fixture._facts(living, fixture.LIBRARY)
+        assert facts[:1] == history and [fact["id"] for fact in facts[1:]] == expected
+        assert _archive_ids(report) == expected
+
+
+def test_conflict_only_records_still_valid_attempts_without_overwriting_newer_progress():
+    llm = fixture._LLM()
+    with fixture._env(llm) as (conn, scratchpad, living, worker):
+        valid, edited, removed, newer = _batch(conn, scratchpad, count=4)
+        anchor = fixture._add(conn, scratchpad, "proj:library 已确认。")
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+
+        def concurrent_changes(system, user):
+            if not llm.calls:
+                with closing(init_db(path)) as other:
+                    other.execute("UPDATE living_states SET version = version + 1 WHERE entity_id = ?",
+                                  (fixture.LIBRARY,))
+                    other.execute("UPDATE scratchpad_log SET raw_text = '已修改' WHERE id = ?", (edited,))
+                    other.execute("DELETE FROM scratchpad_log WHERE id = ?", (removed,))
+                    other.execute("INSERT INTO scratchpad_routing VALUES (?, 'newer', 3, 'model_unknown', "
+                                  "'2026-12-20 12:00:00', '2026-12-21 12:00:00')", (newer,))
+                    other.commit()
+            llm.calls.append((system, user))
+            return llm.answer
+
+        llm.chat = concurrent_changes
+        report = worker.run_consolidation()
+        assert report["archived_logs"] == 0 and not fixture._facts(living, fixture.LIBRARY)
+        assert not fixture._item(report, anchor)["model_attempted"]
+        state = _schedule(conn)
+        assert state[newer] == (3, "model_unknown", "2026-12-21 12:00:00")
+        assert set(state) == {valid, newer} and state[valid][:2] == (1, "card_changed")
+
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_") and callable(value)]
     for test in tests:

@@ -139,6 +139,11 @@ def _age_days(created_at: Any) -> Optional[int]:
     return max(0, (datetime.now(timezone.utc) - created).days)
 
 
+def _fact_order(row: Dict[str, Any]) -> Tuple[str, int]:
+    created = row.get("created_at")
+    return created if isinstance(created, str) else "", row["id"]
+
+
 def _merge_facts(current: Optional[Dict[str, Any]], new: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     existing = current["metadata"].get("facts", []) if current else []
     if not isinstance(existing, list):
@@ -213,10 +218,18 @@ class _RouteRetry(NamedTuple):
     @classmethod
     def after_call(cls, input_hash: str, previous: Optional["_RouteRetry"], outcome: str) -> "_RouteRetry":
         attempts = previous.attempts + 1 if previous else 1
-        hours = 48 if outcome == "would_route" else 6 * 2 ** min(attempts - 1, 3)
+        if outcome == "confirmed":
+            delay = timedelta(0)
+        elif outcome == "would_route":
+            delay = timedelta(hours=48)
+        else:
+            delay = timedelta(hours=6)
+            if previous and previous.last_outcome in ("model_failed", "model_unknown", "model_candidate_mismatch"):
+                last = datetime.strptime(previous.last_attempt_at, _TIME_FORMAT)
+                due = datetime.strptime(previous.next_retry_at, _TIME_FORMAT)
+                delay = min(timedelta(hours=48), max(delay, 2 * (due - last)))
         now = datetime.now(timezone.utc)
-        return cls(input_hash, attempts, outcome, now.strftime(_TIME_FORMAT),
-                   (now + timedelta(hours=hours)).strftime(_TIME_FORMAT))
+        return cls(input_hash, attempts, outcome, now.strftime(_TIME_FORMAT), (now + delay).strftime(_TIME_FORMAT))
 
 
 def _load_retries(conn: sqlite3.Connection, ids: List[int]) -> Dict[int, _RouteRetry]:
@@ -337,6 +350,7 @@ class _RoutingReport:
         self.items: List[Dict[str, Any]] = []
         self.budget = _ModelBudget()
         self.retry_updates: Dict[int, _RouteRetry] = {}
+        self.confirmed: Dict[int, _RouteRetry] = {}
 
     @property
     def write_decision(self) -> str:
@@ -499,6 +513,11 @@ class DreamConsolidator:
         candidates = self._merge_candidates(
             plans, candidate_logs, snap, routing, skipped_source_scope=skipped_source_scope
         )
+        for plan in plans:
+            if plan.get("facts"):
+                plan["facts"].sort(key=_fact_order)
+                order = {fact["id"]: index for index, fact in enumerate(plan["facts"])}
+                plan["logs"].sort(key=lambda log: order.get(log["id"], -1))
         folded = [log for plan in plans for log in plan["logs"]]
         if not folded and not candidates["rejected"] and not routing.retry_updates:
             report = {
@@ -669,6 +688,10 @@ class DreamConsolidator:
                 reason = "card_changed"
             if reason:
                 skipped_changed.append({"entity_id": entity_id, "reason": reason})
+                for log in plan["logs"]:
+                    log_id = log["id"]
+                    if log_id in routing.confirmed and log_id not in changed:
+                        routing.retry_updates[log_id] = routing.confirmed[log_id]._replace(last_outcome=reason)
             else:
                 kept.append(plan)
         return kept, [log for log in rejected if log["id"] not in changed], skipped_changed
@@ -833,7 +856,9 @@ class DreamConsolidator:
             )
             attempted = routing.budget.calls > before
             next_retry_at = retry.next_retry_at if retry and route["reason"] == "model_retry_wait" else None
-            if attempted and not routing.dry_run and (not route["target"] or routing.mode != ROUTING_APPLY):
+            if attempted and not routing.dry_run and route["target"] and routing.mode == ROUTING_APPLY:
+                routing.confirmed[log["id"]] = _RouteRetry.after_call(input_hash, retry, "confirmed")
+            elif attempted and not routing.dry_run:
                 update = _RouteRetry.after_call(input_hash, retry, route["reason"] or "would_route")
                 routing.retry_updates[log["id"]] = update
                 next_retry_at = update.next_retry_at
@@ -903,7 +928,7 @@ class DreamConsolidator:
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
-        for log in sorted(eligible_logs, key=lambda item: (item["created_at"], item["id"])):
+        for log in sorted(eligible_logs, key=_fact_order):
             if log.get("expired_at"):
                 continue
             kind = CANDIDATE_DECISION if log.get("category") == CANDIDATE_DECISION else CANDIDATE_FACT
