@@ -6,6 +6,7 @@ candidate 候选经 System 2 二次核实后并入 facts,严禁参与定案改�
 """
 import argparse
 import gzip
+import hashlib
 import json
 import logging
 import os
@@ -17,7 +18,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
 from baize.core.fact_router import (
     RESERVED_ENTITIES, ROUTING_APPLY, anchor_key, anchor_map_of, fact_routing_mode, is_exploratory,
@@ -138,6 +139,11 @@ def _age_days(created_at: Any) -> Optional[int]:
     return max(0, (datetime.now(timezone.utc) - created).days)
 
 
+def _fact_order(row: Dict[str, Any]) -> Tuple[str, int]:
+    created = row.get("created_at")
+    return created if isinstance(created, str) else "", row["id"]
+
+
 def _merge_facts(current: Optional[Dict[str, Any]], new: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     existing = current["metadata"].get("facts", []) if current else []
     if not isinstance(existing, list):
@@ -202,6 +208,61 @@ def _entity_index_of(states: List[Dict[str, Any]]) -> Dict[str, str]:
             index.setdefault(alias, state["entity_id"])
     return index
 
+class _RouteRetry(NamedTuple):
+    input_hash: str
+    attempts: int
+    last_outcome: str
+    last_attempt_at: str
+    next_retry_at: str
+
+    @classmethod
+    def after_call(cls, input_hash: str, previous: Optional["_RouteRetry"], outcome: str) -> "_RouteRetry":
+        attempts = previous.attempts + 1 if previous else 1
+        if outcome == "confirmed":
+            delay = timedelta(0)
+        elif outcome == "would_route":
+            delay = timedelta(hours=48)
+        else:
+            delay = timedelta(hours=6)
+            if previous and previous.last_outcome in ("model_failed", "model_unknown", "model_candidate_mismatch"):
+                last = datetime.strptime(previous.last_attempt_at, _TIME_FORMAT)
+                due = datetime.strptime(previous.next_retry_at, _TIME_FORMAT)
+                delay = min(timedelta(hours=48), max(delay, 2 * (due - last)))
+        now = datetime.now(timezone.utc)
+        return cls(input_hash, attempts, outcome, now.strftime(_TIME_FORMAT), (now + delay).strftime(_TIME_FORMAT))
+
+
+def _load_retries(conn: sqlite3.Connection, ids: List[int]) -> Dict[int, _RouteRetry]:
+    retries = {}
+    for start in range(0, len(ids), _DELETE_CHUNK):
+        chunk = ids[start:start + _DELETE_CHUNK]
+        rows = conn.execute(
+            "SELECT log_id, input_hash, attempts, last_outcome, last_attempt_at, next_retry_at "
+            f"FROM scratchpad_routing WHERE log_id IN ({','.join('?' * len(chunk))})", chunk,
+        )
+        retries.update((row[0], _RouteRetry(*row[1:])) for row in rows)
+    return retries
+
+
+def _save_retries(conn: sqlite3.Connection, updates: Dict[int, _RouteRetry]) -> None:
+    conn.executemany(
+        """
+        INSERT INTO scratchpad_routing(log_id, input_hash, attempts, last_outcome, last_attempt_at, next_retry_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(log_id) DO UPDATE SET input_hash=excluded.input_hash, attempts=excluded.attempts,
+            last_outcome=excluded.last_outcome, last_attempt_at=excluded.last_attempt_at,
+            next_retry_at=excluded.next_retry_at
+        """,
+        [(log_id, *retry) for log_id, retry in updates.items()],
+    )
+
+
+def _catalog_hash(states: List[Dict[str, Any]]) -> str:
+    entries = [(state["entity_id"], state["display_name"], state["metadata"].get("aliases", []))
+               for state in states if state["entity_id"] not in RESERVED_ENTITIES]
+    return hashlib.sha256(json.dumps(entries).encode("utf-8")).hexdigest()
+
+
 class _Snapshot:
     """Issue #87:阶段 1 在锁内取好的内存快照。阶段 2 的分析与模型调用只读它,不再碰共享的数据库连接。"""
 
@@ -214,6 +275,8 @@ class _Snapshot:
         self.phase_logs = phase_logs
         self.states = states
         self.fingerprints = fingerprints
+        self.retries: Dict[int, _RouteRetry] = {}
+        self.catalog_hash = _catalog_hash(states)
         self.index = _entity_index_of(states)
         routable = [state for state in states if state["entity_id"] not in RESERVED_ENTITIES]
         self.catalog = "; ".join(
@@ -286,6 +349,8 @@ class _RoutingReport:
         self.preview_chars = max(0, min(int(preview_chars or 0), _PREVIEW_MAX))
         self.items: List[Dict[str, Any]] = []
         self.budget = _ModelBudget()
+        self.retry_updates: Dict[int, _RouteRetry] = {}
+        self.confirmed: Dict[int, _RouteRetry] = {}
 
     @property
     def write_decision(self) -> str:
@@ -296,6 +361,7 @@ class _RoutingReport:
         via: Optional[str] = None, ranked: Optional[List[Tuple[str, int]]] = None,
         reason: Optional[str] = None, anchor_note: Optional[str] = None, anchor_name: Optional[str] = None,
         name_result: Optional[str] = None, model_answer: Optional[str] = None,
+        model_attempted: bool = False, next_retry_at: Optional[str] = None,
     ) -> None:
         age = _age_days(log.get("created_at"))
         item: Dict[str, Any] = {
@@ -303,6 +369,10 @@ class _RoutingReport:
             "scores": [[entity_id, score] for entity_id, score in (ranked or [])[:2]],
             "reason": reason, "age_days": age,
         }
+        if kind == "explicit":
+            item["model_attempted"] = model_attempted
+        if next_retry_at:
+            item["next_retry_at"] = next_retry_at
         if anchor_note:
             item["anchor"] = anchor_note
         if anchor_name:
@@ -443,8 +513,13 @@ class DreamConsolidator:
         candidates = self._merge_candidates(
             plans, candidate_logs, snap, routing, skipped_source_scope=skipped_source_scope
         )
+        for plan in plans:
+            if plan.get("facts"):
+                plan["facts"].sort(key=_fact_order)
+                order = {fact["id"]: index for index, fact in enumerate(plan["facts"])}
+                plan["logs"].sort(key=lambda log: order.get(log["id"], -1))
         folded = [log for plan in plans for log in plan["logs"]]
-        if not folded and not candidates["rejected"]:
+        if not folded and not candidates["rejected"] and not routing.retry_updates:
             report = {
                 "status": "ok", "archived_logs": 0, "updated_states": [],
                 "archive_file": None, "skipped_explicit": skipped,
@@ -456,7 +531,7 @@ class DreamConsolidator:
                 )
         else:
             with guard:
-                report = self._commit(snap, plans, candidates, skipped, judge_report, target_date, dry_run)
+                report = self._commit(snap, plans, candidates, skipped, judge_report, target_date, dry_run, routing)
         for change in report.get("skipped_changed", []):
             routing.defer(change["entity_id"], change["reason"])
         report["routing"] = routing.as_dict()
@@ -488,7 +563,9 @@ class DreamConsolidator:
             row[0]: (row[1], row[2], row[3])
             for row in self.conn.execute("SELECT entity_id, version, updated_at, current_decision FROM living_states")
         }
-        return _Snapshot(phase_logs, states, fingerprints)
+        snap = _Snapshot(phase_logs, states, fingerprints)
+        snap.retries = _load_retries(self.conn, [log["id"] for log in phase_logs if log["phase_hint"] == EXPLICIT_HINT])
+        return snap
 
     def _commit(
         self,
@@ -499,16 +576,22 @@ class DreamConsolidator:
         judge_report: Dict[str, Any],
         target_date: Optional[str],
         dry_run: bool,
+        routing: _RoutingReport,
     ) -> Dict[str, Any]:
         """阶段 3(调用方持锁):写事务内重新检查,只归档并回写仍然有效的部分。"""
         self.conn.execute("BEGIN IMMEDIATE")
         try:
-            plans, rejected, skipped_changed = self._recheck(snap, plans, candidates["rejected"])
+            plans, rejected, skipped_changed = self._recheck(snap, plans, candidates["rejected"], routing)
+            if not dry_run and routing.retry_updates:
+                _save_retries(self.conn, routing.retry_updates)
             folded = [log for plan in plans for log in plan["logs"]]
             total = len(folded) + len(rejected)
             report: Dict[str, Any]
             if total == 0:
-                self.conn.rollback()
+                if dry_run:
+                    self.conn.rollback()
+                else:
+                    self.conn.commit()
                 report = {
                     "status": "ok", "archived_logs": 0, "updated_states": [], "archive_file": None,
                     "skipped_explicit": skipped, "batch_judge": judge_report, "candidates": candidates,
@@ -519,7 +602,7 @@ class DreamConsolidator:
                     )
             elif dry_run:
                 changes: List[Dict[str, Any]] = []
-                would_update = self._apply(plans, rejected, changes=changes, in_txn=True)
+                would_update = self._apply(plans, rejected, changes=changes, dry_run=True, in_txn=True)
                 self.conn.rollback()
                 report = {
                     "status": "dry_run", "dry_run": True,
@@ -541,7 +624,7 @@ class DreamConsolidator:
                     "batch_judge": judge_report,
                     "candidates": candidates,
                 }
-        except Exception:
+        except BaseException:
             self.conn.rollback()
             raise
         if skipped_changed:
@@ -549,22 +632,48 @@ class DreamConsolidator:
         return report
 
     def _recheck(
-        self, snap: _Snapshot, plans: List[Dict[str, Any]], rejected: List[Dict[str, Any]]
+        self, snap: _Snapshot, plans: List[Dict[str, Any]], rejected: List[Dict[str, Any]], routing: _RoutingReport,
     ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
         """卡片指纹(版本、更新时间、定案)与快照一致、来源草稿行都还在且未过期,这一组才写;否则整组跳过留到下次。"""
-        ids = [log["id"] for plan in plans for log in plan["logs"]] + [log["id"] for log in rejected]
-        live: Dict[int, Tuple[Optional[str], Optional[str]]] = {}
+        sources = {log["id"]: log for plan in plans for log in plan["logs"]}
+        sources.update((log["id"], log) for log in rejected)
+        if routing.retry_updates:
+            sources.update((log["id"], log) for log in snap.phase_logs if log["id"] in routing.retry_updates)
+        ids = list(sources)
+        fields = ("session_id", "role", "raw_text", "phase_hint", "noul_score", "created_at", "expired_at",
+                  "category", "reason", "source_scope")
+        live = {}
         for start in range(0, len(ids), _DELETE_CHUNK):
             chunk = ids[start:start + _DELETE_CHUNK]
             placeholders = ",".join("?" * len(chunk))
-            for row_id, phase_hint, expired_at in self.conn.execute(
-                f"SELECT id, phase_hint, expired_at FROM scratchpad_log WHERE id IN ({placeholders})", chunk
+            for row in self.conn.execute(
+                f"SELECT id, {','.join(fields)} FROM scratchpad_log WHERE id IN ({placeholders})", chunk
             ):
-                live[row_id] = (phase_hint, expired_at)
+                live[row[0]] = row[1:]
 
-        def still_valid(log: Dict[str, Any]) -> bool:
-            row = live.get(log["id"])
-            return row is not None and row[1] is None and row[0] == log["phase_hint"]
+        explicit_ids = [key for key, log in sources.items() if log["phase_hint"] == EXPLICIT_HINT]
+        latest = _load_retries(self.conn, explicit_ids)
+        catalog_changed = bool(explicit_ids) and _catalog_hash(self.living.list_active_states()) != snap.catalog_hash
+        changed = {}
+        for log_id, log in sources.items():
+            if log.get("expired_at") is not None or live.get(log_id) != tuple(log.get(field) for field in fields):
+                changed[log_id] = "source_rows_changed"
+            elif log["phase_hint"] == EXPLICIT_HINT and catalog_changed:
+                changed[log_id] = "catalog_changed"
+            elif latest.get(log_id) != snap.retries.get(log_id):
+                changed[log_id] = "routing_changed"
+        for item in routing.items:
+            log_id = item["id"]
+            if log_id not in sources or not item.get("model_attempted"):
+                continue
+            age = _age_days(sources[log_id]["created_at"])
+            if age is not None and age > _STALE_DAYS:
+                changed.setdefault(log_id, "stale")
+                item.update(stale=True, age_days=age)
+            if log_id in changed and log_id in routing.retry_updates:
+                del routing.retry_updates[log_id]
+                item.update(decision="deferred", reason=changed[log_id])
+                item.pop("next_retry_at", None)
 
         current = {
             row[0]: (row[1], row[2], row[3])
@@ -574,13 +683,18 @@ class DreamConsolidator:
         skipped_changed: List[Dict[str, Any]] = []
         for plan in plans:
             entity_id = plan["entity_id"]
+            reason = next((changed[log["id"]] for log in plan["logs"] if log["id"] in changed), None)
             if current.get(entity_id) != snap.fingerprints.get(entity_id):
-                skipped_changed.append({"entity_id": entity_id, "reason": "card_changed"})
-            elif not all(still_valid(log) for log in plan["logs"]):
-                skipped_changed.append({"entity_id": entity_id, "reason": "source_rows_changed"})
+                reason = "card_changed"
+            if reason:
+                skipped_changed.append({"entity_id": entity_id, "reason": reason})
+                for log in plan["logs"]:
+                    log_id = log["id"]
+                    if log_id in routing.confirmed and log_id not in changed:
+                        routing.retry_updates[log_id] = routing.confirmed[log_id]._replace(last_outcome=reason)
             else:
                 kept.append(plan)
-        return kept, [log for log in rejected if still_valid(log)], skipped_changed
+        return kept, [log for log in rejected if log["id"] not in changed], skipped_changed
 
     def _batch_judge_step(self, lock: Optional[Any] = None) -> Dict[str, Any]:
         # Issue #44 PR4:System 2 判相态准召未经标注样本验证前默认不跑,防夜间误判改写定案
@@ -601,6 +715,7 @@ class DreamConsolidator:
         self, text: str, index: Dict[str, str], snap: _Snapshot, verdict_entity: Any = None, *,
         anchor_map: Optional[Dict[str, Set[str]]] = None, budget: Optional[_ModelBudget] = None,
         created_at: Optional[str] = None, require_system2: bool = False,
+        retry: Optional[_RouteRetry] = None,
     ) -> Dict[str, Any]:
         """未固化事实归哪张卡:开头锚点 > 候选核实给出的实体 > 名字候选/System 2。
 
@@ -619,13 +734,14 @@ class DreamConsolidator:
                 return {**self._routed(None, None, [], stop), "reason": stop, "anchor_name": anchor_name}
             note = "reserved_anchor"
         result = self._route_by_name_or_model(
-            text, index, snap, verdict_entity, note, budget, created_at, require_system2=require_system2,
+            text, index, snap, verdict_entity, note, budget, created_at, require_system2=require_system2, retry=retry,
         )
         return {**result, "anchor_name": anchor_name}
 
     def _route_by_name_or_model(
         self, text: str, index: Dict[str, str], snap: _Snapshot, verdict_entity: Any, note: Optional[str],
         budget: Optional[_ModelBudget], created_at: Optional[str], *, require_system2: bool = False,
+        retry: Optional[_RouteRetry] = None,
     ) -> Dict[str, Any]:
         if isinstance(verdict_entity, str) and verdict_entity in index:
             return self._routed(index[verdict_entity], "verdict", [], note)
@@ -644,6 +760,8 @@ class DreamConsolidator:
             return {**result, "reason": "no_system2"}
         if age is not None and age > _STALE_DAYS:
             return {**result, "reason": "stale"}
+        if retry and retry.next_retry_at > datetime.now(timezone.utc).strftime(_TIME_FORMAT):
+            return {**result, "reason": "model_retry_wait"}
         if budget.past_deadline:
             return {**result, "reason": "model_deadline"}
         if budget.exhausted:
@@ -700,9 +818,16 @@ class DreamConsolidator:
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
-        for log in sorted(logs, key=lambda item: (
-            item["created_at"] if isinstance(item["created_at"], str) else "", item["id"],
-        )):
+        now = datetime.now(timezone.utc).strftime(_TIME_FORMAT)
+
+        def queue_order(log: Dict[str, Any]) -> Tuple[str, int, int]:
+            previous = snap.retries.get(log["id"])
+            if previous:
+                return previous.last_attempt_at, previous.attempts, log["id"]
+            created = log["created_at"] if isinstance(log["created_at"], str) else ""
+            return min(created, now), 0, log["id"]
+
+        for log in sorted(logs, key=queue_order):
             scope_reason = _source_scope_skip_reason(log)
             if scope_reason:
                 skipped.append({"id": log["id"], "kind": "source_scope", "reason": scope_reason})
@@ -718,11 +843,27 @@ class DreamConsolidator:
                 skipped.append({"id": log["id"], "kind": "exploratory", "reason": "含探索或疑问措辞,不作为事实固化"})
                 routing.add(log, "explicit", "exploratory", reason="exploratory")
                 continue
+            input_hash = hashlib.sha256(
+                f"{snap.catalog_hash}:{routing.mode}:{log['raw_text']}".encode("utf-8")
+            ).hexdigest()
+            retry = snap.retries.get(log["id"])
+            if retry and retry.input_hash != input_hash:
+                retry = None
+            before = routing.budget.calls
             route = self._route_fact(
                 log["raw_text"], index, snap, anchor_map=anchor_map,
-                budget=routing.budget, created_at=log["created_at"], require_system2=True,
+                budget=routing.budget, created_at=log["created_at"], require_system2=True, retry=retry,
             )
+            attempted = routing.budget.calls > before
+            next_retry_at = retry.next_retry_at if retry and route["reason"] == "model_retry_wait" else None
+            if attempted and not routing.dry_run and route["target"] and routing.mode == ROUTING_APPLY:
+                routing.confirmed[log["id"]] = _RouteRetry.after_call(input_hash, retry, "confirmed")
+            elif attempted and not routing.dry_run:
+                update = _RouteRetry.after_call(input_hash, retry, route["reason"] or "would_route")
+                routing.retry_updates[log["id"]] = update
+                next_retry_at = update.next_retry_at
             detail = {
+                "model_attempted": attempted, "next_retry_at": next_retry_at,
                 "ranked": route["ranked"], "anchor_note": route["note"], "anchor_name": route["anchor_name"],
                 "name_result": route["name_result"], "model_answer": route["model_answer"],
             }
@@ -787,7 +928,7 @@ class DreamConsolidator:
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
-        for log in sorted(eligible_logs, key=lambda item: (item["created_at"], item["id"])):
+        for log in sorted(eligible_logs, key=_fact_order):
             if log.get("expired_at"):
                 continue
             kind = CANDIDATE_DECISION if log.get("category") == CANDIDATE_DECISION else CANDIDATE_FACT
@@ -1282,12 +1423,13 @@ class DreamConsolidator:
                     self.graph.add_edge(entity_id, plan_id, "decided_as", valid_at=now, commit=False)
                 updated.append(entity_id)
 
-            folded_ids = [log["id"] for plan in plans for log in plan["logs"]]
-            folded_ids += [log["id"] for log in (rejected_logs or [])]
-            for start in range(0, len(folded_ids), _DELETE_CHUNK):
-                chunk = folded_ids[start:start + _DELETE_CHUNK]
-                placeholders = ",".join("?" * len(chunk))
-                self.conn.execute(f"DELETE FROM scratchpad_log WHERE id IN ({placeholders})", chunk)
+            if not dry_run:
+                folded_ids = [log["id"] for plan in plans for log in plan["logs"]]
+                folded_ids += [log["id"] for log in (rejected_logs or [])]
+                for start in range(0, len(folded_ids), _DELETE_CHUNK):
+                    chunk = folded_ids[start:start + _DELETE_CHUNK]
+                    placeholders = ",".join("?" * len(chunk))
+                    self.conn.execute(f"DELETE FROM scratchpad_log WHERE id IN ({placeholders})", chunk)
             if in_txn:
                 pass
             elif dry_run:
