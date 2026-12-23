@@ -69,7 +69,13 @@
 - **无锚点**：卡名和别名只提供候选，不能直接写卡。例如「设备验收通过，附件存放在 FileBox」中的 FileBox 只是附件位置。夜间整理需要 System 2 确认事实主体；没有名称候选时，模型仍可从有效卡目录选卡。
 - **默认只给建议**：`CORTEX_FACT_ROUTING` 默认为 `log`，模型选卡成功也只记录建议，未开放无锚点自动写入。创建时间无效、距创建已超过 14 个整天（满 15 天起）、模型不可用或调用失败、无法确定主体或选择与候选不符时，暂缓归卡并保留原记录。
 
-本阶段不涉及普通对话提炼、历史回填或新旧事实冲突解决。详见[架构文档 §2.4](docs/ARCHITECTURE.md#24-layer-3-慢波合成睡眠-dream-consolidation)。
+#### 哪些笔记会先得到模型调用？（#133，PR #134）
+
+每轮仍最多调用选卡模型 **10 次**，从本轮预算开始计时，满 **480 秒**不再发起新调用。例如，12 条同时创建的合格笔记中，首轮前 10 条都未能确认主体，第 11、12 条只是预算未轮到（`model_cap`），不算失败。下一轮即使重建整理器、重开数据库，也能先处理这两条。看报告中的 `routing.items[].model_attempted` 可判断本轮是否真的调用过模型。
+
+正式整理把进度存入 SQLite 的 `scratchpad_routing`。连续调用失败、无法确认或与候选不符时，依次等待 6、12、24、48 小时，之后每次等待 48 小时。默认 `log` 下，成功建议也会等待 48 小时，模型建议本身不写卡。正文、有效卡目录或归卡模式改变后，旧冷却不再阻止重新判断。合法开头锚点仍可直达。
+
+轮转只改变调用机会，不放宽来源、主体或时效要求，也不做历史回填。详见[架构文档 §2.4](docs/ARCHITECTURE.md#24-layer-3-慢波合成睡眠-dream-consolidation)。
 
 ---
 
@@ -111,7 +117,7 @@ pip install -r requirements.txt
 | `CORTEX_DAY_JUDGE` | 白天判定器的结果能否写进正式记忆。只有等于 `apply` 才保留白天的 approval / rejection | `log_only`：approval / rejection 降为普通行，原判定记入 `reason` 列；`GET /health` 的 `day_judge` 字段回显当前模式 |
 | `CORTEX_BATCH_JUDGE` | 夜间批量判研总开关，`1` / `true` / `on` 开启 | 关闭 |
 | `CORTEX_LLM_URL`、`CORTEX_LLM_KEY` | System 2（慢波合成、批量判研、candidate 核实）使用的 OpenAI 兼容网关地址与密钥，需同时设置 | 定案抽取降级为正则规则；无锚点显式笔记暂缓归卡；批量判研与 candidate 核实不运行 |
-| `CORTEX_FACT_ROUTING` | 控制模型选卡结果是否进入写卡流程，不影响合法开头锚点直达 | `log`，只记录建议 |
+| `CORTEX_FACT_ROUTING` | 控制模型选卡结果是否进入写卡流程，不影响合法开头锚点直达 | `log`，模型只给建议；正式整理可保存调度进度 |
 | `CORTEX_REASONING_MODEL` | System 2 使用的模型名 | 使用代码内置默认值（见 `baize/intelligence/phase_detector.py`） |
 | `CORTEX_AGENT_TOKENS` | 凭据表，格式 `token:agent_id,token2:agent_id2` | 不校验，所有写入归属 `default` |
 | `CORTEX_ALLOW_ADMIN_SEED` | 是否放行 `POST /v1/admin/seed`，`1` / `true` / `on` 放行 | 拒绝（403） |
@@ -204,7 +210,7 @@ Persistent=true
 WantedBy=timers.target
 ```
 
-想先看今晚会改什么，把请求体换成 `{"dry_run": true}`：它会真的跑一遍分析，返回哪些卡会变、从什么改成什么、会留哪些墓碑，但不写库、不写冷归档。它不占用整理互斥，但分析时仍会调用 System 2（只读，会产生模型调用）。
+想先看今晚会改什么，把请求体换成 `{"dry_run": true}`。预演不占用整理互斥，不推进归卡调度，也不写冷归档。分析时仍可能调用 System 2；有写卡计划时，会在事务内试写并整体回滚，以展示卡片和墓碑的变化。
 
 整理调用模型期间不再持有服务的全局锁，召回和写入不会被挡住；同一时间只允许一次真实整理，重复触发会立即返回 `{"status": "busy", ...}`（HTTP 200），不排队也不重复整理。整理期间如果卡片或来源草稿行被改过，这一组会被跳过、留到下次，响应里多出 `skipped_changed`（每项含 `entity_id` 与 `reason`）。
 
@@ -359,7 +365,7 @@ curl -s http://127.0.0.1:8768/health
 for f in tests/test_*.py; do PYTHONPATH=. python "$f" || echo "FAILED: $f"; done
 ```
 
-每个测试文件也可以单独运行，例如 `PYTHONPATH=. python tests/test_phase1_mvp.py`。仓库目前有 45 个测试文件，修改代码后请全部跑一遍。
+每个测试文件也可以单独运行，例如 `PYTHONPATH=. python tests/test_phase1_mvp.py`。仓库目前有 60 个测试文件，修改代码后请全部跑一遍。
 
 ---
 
@@ -395,7 +401,7 @@ baize-cortex/
 │   │   ├── ppr_engine.py      # 吸引子能量扩散检索引擎 (Personalized PageRank)
 │   │   └── recall_router.py   # 统一认知召回路由 (2-gram 分词 / 加权打分 / PPR 游走 / 方案节点追溯 / 草稿兜底)
 │   ├── storage/               # 存储底座 (SQLite WAL)
-│   │   ├── schema.sql         # 四层正交物理数据库 Schema
+│   │   ├── schema.sql         # 四层数据库 Schema，含归卡调度表 scratchpad_routing
 │   │   ├── migrations.py      # Phase A 增量迁移 (可重复执行、迁移前备份)
 │   │   └── db.py              # 连接与 PRAGMA 初始化
 │   ├── client/                # cortex 插件参考实现 (纯标准库)
@@ -426,6 +432,7 @@ baize-cortex/
 │   ├── test_issue84_plan_node_trace.py # Issue #84: 方案节点追溯与兜底续走 (含群聊闸)
 │   ├── test_issue87_consolidate_out_of_lock.py # Issue #87: 整理调模型不持全局锁、复查回写、整理互斥与 dry_run
 │   ├── test_issue130_explicit_subject_routing.py # Issue #130: 显式笔记的主体确认与暂缓条件
+│   ├── test_issue133_routing_fair_retry.py # Issue #133: 归卡轮转、退避、并发复查与写入顺序
 │   ├── test_issue105_resident_layer.py # Issue #105: 常驻层 (校验 / 增查改删与历史 / 预算 / 群聊只给 group_ok / 插件取块 / 导入脚本)
 │   ├── test_issue105_pr2_*.py      # Issue #105 PR2: 外迁 (字数 / 阈值 / 挑选 / 备份 / 权限属主 / 回滚)、触发点与写失败兜底、与 Hermes 抢锁并发、常驻层合并降级
 │   ├── test_issue75_day_judge_log_only.py # Issue #75: 白天判定器只记日志 (CORTEX_DAY_JUDGE) 与草稿行软清理
@@ -464,6 +471,7 @@ baize-cortex/
 - [x] **Issue #87: 整理调模型挪出全局锁** —— 整理改为三段（锁内快照、锁外调模型、锁内复查回写），卡片或来源行被改过则整组跳过；整理专用非阻塞互斥，重复触发返回 `busy`；`dry_run` 同样走三段式
 - [x] **Issue #105 PR1: 常驻层** —— 新表 `resident_rules` 与历史表、`/v1/resident*` 读写接口（写接口带 `dry_run`）、`group_ok` 写入校验（拦 IP / 路径 / 主机端口 / URL / 凭据，`USER.md` 来源不得标 `group_ok`）、私聊 1500 / 群聊 600 字符预算与 report、插件 `resident_block`（`system_prompt_block` 委托）、人审清单导入脚本；`MEMORY.md` / `USER.md` 自动外迁留给 PR2
 - [x] **Issue #130 第一阶段：显式笔记归卡（PR #131）** —— 私聊开头锚点保留直达；无锚点时由 System 2 确认主体，默认只记录建议
+- [x] **Issue #133：固定预算下轮转归卡（PR #134）** —— 无锚点显式事实跨轮保留尝试进度，到期重试；同卡本轮写入与归档仍按来源时间和 ID 排序
 - [x] **README 快速开始** —— 安装、环境变量、启动、定时任务、插件部署与升级说明
 - [ ] **Issue #64: System 2 批量判研准召定线与慢波 candidate 闭环** —— 已完成 PR #65（只读评测引擎 judge_eval、布尔校验/标签保留契约硬化）与 PR #68（提示词定案与事实边界对齐）；NAS 侧黄金集复核已完成，PR #70（提示词 v3，草稿）实测三轮准确率 73%~74%，未达 95% 准入线，事实候选留存仍不稳；`CORTEX_BATCH_JUDGE` 继续保持 off，待准召达标后再受控启用
 - [ ] **后续: 全量生产平滑割接** —— 现役存量数据提纯与全场景持续演化(原路线图中的 Phase 6 编号已被别名提纯占用,此项改为不编号待排期)
