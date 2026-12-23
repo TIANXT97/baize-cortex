@@ -74,10 +74,10 @@
 - **流程**：
   0. 批量判研（Issue #44 PR4，`CORTEX_BATCH_JUDGE` 开启时）：`BatchJudgeRunner` 捞 `judge_status='pending'` 的 user 行，按会话切片 10 条/批（批不跨会话，缓解锚定效应）、每条裁 300 字符交 System 2 判相态，批次 ID/条数严格校验；approval/rejection 需 `confidence>=0.9`，高 noul 事实与弱信号计划进 candidate；单批失败重试上限 3 次后入 `failed` 终态，不阻塞折叠；切批对 `session_id IS NULL` 的行同样成立（`ORDER BY session_id` 把 NULL 排最前，Issue #56 P0-1）。整步异常隔离（Issue #56 P0-2）：`run()` 抛出的任何异常都会先 `rollback` 未提交批次、记 WARNING（logger `baize.consolidator`），报告 `batch_judge` 返回 `{"status": "failed", "error": ...}`（截断 200 字符），后续折叠照常执行——增强项无权击杀主流程；
   1. 阶段一，锁内取快照（Issue #87）：读取 `phase_hint` 非空的待处理草稿、全部现役卡、最近 30 分钟内更新的实体，以及每张卡的指纹 `(version, updated_at, current_decision)`，存入内存快照后立刻放锁；
-  2. 阶段二，锁外分析并调模型：只读内存快照，按实体分组、判定授权批准门，调用 System 2 抽取定案、核实 candidate；这一段不再碰共享的数据库连接，召回与写入不被挡住；
+  2. 阶段二，锁外分析并调模型：只读内存快照，按实体分组、判定授权批准门，调用 System 2 抽取定案、核实 candidate、确认无锚点显式笔记的主体；这一段不再碰共享的数据库连接，召回与写入不被挡住；
   3. 阶段三，锁内复查并回写：开写事务（`BEGIN IMMEDIATE`）后先复查——来源草稿行必须仍在、未过期、`phase_hint` 未变，目标卡的指纹必须与快照一致；任一不满足就整组跳过，草稿行留到下次，并在报告的 `skipped_changed` 里记一笔。通过复查的部分，先把将被折叠的记录写入唯一命名的 gzip 归档并 `fsync`，再在同一事务里更新 `living_states`、写图谱节点与 `decided_as` 边、失效旧边，并只删除本次真正折叠的记录 ID；
   4. 失败整体回滚，热表数据不丢；被跳过的组不是错误，下次整理会重新分析。
-- **模型分工**：配置了 `CORTEX_LLM_URL/KEY` 时由 System 2 抽取 `decision / superseded / display_name / aliases`；未配置或调用失败时降级为正则规则。
+- **模型分工**：配置了 `CORTEX_LLM_URL/KEY` 时由 System 2 抽取 `decision / superseded / display_name / aliases`；未配置或调用失败时，定案抽取可降级为正则规则，无锚点显式笔记则暂缓归卡。
 - **全局锁与整理互斥（Issue #87）**：HTTP 服务的所有端点共用一个 `threading.Lock` 和一个数据库连接。整理只在阶段一和阶段三持有该锁（`run_consolidation(..., lock=lock)`），System 2 调用都在锁外；此前整理整段持锁，每次模型调用都会挡住召回和写入。命令行与 MCP 使用各自独立的连接，不传锁。批量判研同理：每批先锁内读待判行，锁外调模型，锁内只对仍是 `judge_status='pending'`、`phase_hint` 仍为空且未过期的行写回。
 - **整理专用互斥**：真实整理走进程内的非阻塞互斥（`DreamConsolidator` 实例上的 `threading.Lock`），拿不到就立即返回 HTTP 200 的 JSON：`status: "busy"`、`message`、`archived_logs: 0`、`updated_states: []`、`archive_file: null`、`skipped_explicit: []`、`batch_judge: {"status": "busy"}`、`candidates: {"verified": 0, "rejected": [], "skipped": []}`，不排队、不重复整理。互斥只在同一个服务进程内有效：MCP 每次调用新建 `DreamConsolidator`、命令行是独立进程，都不共用这把互斥，靠阶段三的复查保证不覆盖对方的改动，最坏情况是重复花一次模型调用。
 - **dry_run**：`dry_run=true` 不占用整理互斥（只读预览，不能挡住夜间任务），同样走三段式；阶段三在写事务里执行真实回写后整体回滚，不写库、不写冷归档、不跑批量判研（`batch_judge: {"status": "skipped_dry_run"}`）。阶段二仍会调用 System 2 做分析与核实，所以会产生模型调用。返回 `status: "dry_run"`、`dry_run: true`、`would_archive_logs`、`would_update_states`、`changes`。
@@ -87,12 +87,25 @@
 - **决策清洗**：定案文本去除半角 `:`、全角 `：` 与首尾空白。
 - **candidate 候选核实（Issue #44 PR4，红线 1）**：`phase_hint='candidate'` 的行（白天快速规则或夜间批量判产出——`noul>=0.8` 的事实类、或 `decision_approved` 但 `confidence<0.9` 的疑似计划）由 System 2 二次核实：通过则并入对应卡 `metadata.facts`（携带 noul 溯源），否决则归档清退并计入报告 `candidates.rejected`；全程不写 `decided_as` 边、不进墓碑、不改写 `current_decision`（**严禁参与定案冲突覆盖**）。召回侧以 `CANDIDATE_UNVERIFIED` 通道降权透出（见 §3.2）。无 System 2 时候选保留待下次并计入报告，不静默丢弃。
   - **按来源类型分流核实（Issue #56 P1-3）**：批量判入流时在 `category` 列记录候选类型——弱信号定案（`decision_approved` 且 `confidence<0.9`）记 `decision`，高 noul 事实记 `fact`；历史 `category` 为 NULL 的候选按 `fact` 处理。事实类问「是否可固化的客观事实」；定案类问「是否一次正式定案、定的是哪件事、归属哪个实体」，返回 `is_decision / subject / entity`，避免真定案因「不是客观事实」被否决。核实通过的定案类条目以 `category=decision`（及 `subject`）并入 facts，红线 1 不变。否决条目在 `candidates.rejected[*].reject_reason` 区分「核实为非客观事实」与「核实为非正式定案」；`candidates.skipped` 仍表示「保留待下次核实」，不区分类型。插件侧（白天）写入的 candidate 目前不带类型，待 P2-5 经 `/v1/scratchpad/log` 可选 `category` 字段补齐。
-- **显式沉淀固化（Issue #25）**：`phase_hint="explicit_addition"` 的记录（由 `cortex_add` 写入）不走授权批准门，`_is_authoritative` 语义保持不变，另由 `_is_explicit_addition` 判定准入：
-  - **归属**：只认文本里的 `proj:` 锚点（含别名解析）命中已有合法实体；命中不了一律落入 `proj:general_decisions`。不使用 `_recent_entity()` 回退，不新建陌生实体、图谱节点或共现边；
-  - **无损合并**：同实体多条按 `(created_at, id)` 升序全部并入 `metadata.facts`（含来源 log id、`category`、`reason`），不做“后者胜出”；与 approval 同组时 approval 保持主结论，显式事实并列补充；只有显式事实时 `current_decision` 保持原值，新建的 `proj:general_decisions` 为空字符串（该列 NOT NULL）；
-  - **不固化的情形**：含探索或疑问措辞（`_EXPLORATION_RE`）、或已被 `supersedes_id` 推翻（`expired_at` 非空）的记录留在热表，并出现在慢波报告的 `skipped_explicit`（带 `id` 与原因），不静默丢弃；定案 / 推翻行（approval、rejection 等非 explicit、非 candidate 的标记行）在分析前同样先剔除 `expired_at` 非空的行（Issue #75），这样软删除能真正挡住夜间折叠；
-  - **模型边界**：LLM 路径只看到用户 approval 等日志，看不到显式事实；事实无论 LLM 是否可用都写入卡片；
-  - **幂等与原子性**：卡片写入与日志清退仍在同一个 `BEGIN IMMEDIATE` 事务内，失败整体回滚，重复运行不产生重复条目；冷归档 jsonl 额外保存 `category`、`reason`。
+- **定案与推翻记录（Issue #75）**：分析前剔除 `expired_at` 非空的记录，避免软删除后仍参与夜间折叠。
+
+#### 显式笔记归卡（Issue #25、#130 第一阶段，PR #131）
+
+`DreamConsolidator._merge_explicit` 单独处理 `phase_hint='explicit_addition'`，不走授权批准门，也不回退到最近实体或 `proj:general_decisions`。本阶段不涉及普通对话提炼、历史回填或新旧事实冲突解决。
+
+1. **先看来源**。只有私聊（`source_scope='dm'`）可归卡。群聊和未知来源即使带锚点也不调模型、不写卡。整理时跳过已被推翻（`expired_at` 非空）的笔记；未命中合法开头锚点时，还会排除探索或疑问表述。
+2. **再看开头锚点**。`proj:` 开头的实体名或别名唯一命中有效卡时直接归卡，无需模型确认，`cortex_add` 可当场写入。锚点未知或有歧义时暂缓，不改用名称猜测或模型选卡。保留名 `proj:general_decisions` 不直达，按无锚点处理。
+3. **无锚点时确认主体**。`_route_fact(..., require_system2=True)` 只把名称匹配当作候选。System 2 判断笔记实际描述的主体，不能仅凭附件、备份路径、依赖清单或对比中顺带提及的名字归卡。
+
+| 名称匹配结果 | 可接受的模型选择 |
+| --- | --- |
+| `pick_winner` 选出明确领先者 | 只能确认该卡，不能改选第二名 |
+| 有候选但无明确领先者 | 只能从命中的候选中选一张 |
+| 无名称候选 | 仍可从有效卡目录（现役卡，排除保留实体）中选一张 |
+
+- **时效与失败**：按 UTC 计算自 `created_at` 起已过的整天数。超过 14 个整天（满 15 天起）或时间缺失、类型错误、无法解析时，不调模型。目录为空、模型不可用、调用预算耗尽、超时、调用失败、返回空值或无效实体、选择与候选不符（`model_candidate_mismatch`）均暂缓，不按名称补写。
+- **整理报告**：`routing.items` 中，无法确认记为 `pending`。默认 `CORTEX_FACT_ROUTING=log`，模型确认后也只记建议（`would_route`）。两者都保留来源记录，本次整理不写卡、不归档该行。只有显式设置为 `apply` 才允许模型结果进入写卡流程；本阶段未开放无锚点自动写入。合法锚点直达不受此开关限制。
+- **实际写入**：同卡事实按 `(created_at, id)` 升序并入 `metadata.facts`，保留来源 id、`category` 和 `reason`，不改写 `current_decision`。夜间整理在同一 `BEGIN IMMEDIATE` 事务内写卡与清退已归档的日志，失败整体回滚，重复整理不重复追加。
 
 ### 2.5 Phase A 增量列（三表共有）
 
@@ -246,7 +259,8 @@ Hermes 网关核心的 `sync_turn` 采用 `(user_content, assistant_content, *, 
 
 | 变量 | 作用 | 未配置时 |
 |---|---|---|
-| `CORTEX_LLM_URL` / `CORTEX_LLM_KEY` | System 2 网关地址与令牌（需同时配置）；HTTP 服务、命令行整理入口 `python -m baize.core.consolidator`、MCP 整理工具三条入口共用 `llm_client_from_env()` 读取（Issue #83） | 三条入口都降级为正则规则折叠，不报错 |
+| `CORTEX_LLM_URL` / `CORTEX_LLM_KEY` | System 2 网关地址与令牌（需同时配置）；HTTP 服务、命令行整理入口 `python -m baize.core.consolidator`、MCP 整理工具三条入口共用 `llm_client_from_env()` 读取（Issue #83） | 定案抽取降级为规则折叠；无锚点显式笔记暂缓归卡 |
+| `CORTEX_FACT_ROUTING` | 控制模型选卡结果是否进入写卡流程，不影响合法开头锚点直达（见 §2.4） | `log`，只记录建议 |
 | `CORTEX_REASONING_MODEL` | 慢波合成使用的模型 | 默认 `cbcn/deepseek-v4.1-flash` |
 | `CORTEX_SYSTEMONE_DREX_URL` / `_KEY` | Drex-Max 门神 | 跳过该门 |
 | `CORTEX_SYSTEMONE_OPENJEV_URL` / `_KEY` | OpenJev 门神 | 跳过该门 |
@@ -281,7 +295,7 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 
 | 接口 | 说明 |
 |---|---|
-| `POST /v1/cortex/add` | 显式沉淀：`content`（≤2000 字符）、`category ∈ {fact, preference, rule, lesson}`、`reason`（≤500 字符）、可选 `supersedes_id` |
+| `POST /v1/cortex/add` | 显式沉淀：`content`（≤2000 字符）、`category ∈ {fact, preference, rule, lesson}`、`reason`（≤500 字符）、可选 `supersedes_id`；`scope` 记为 `source_scope`，只有 `scope=dm` 可归卡（见 §2.4） |
 | `POST /v1/scratchpad/log` | 草稿追加；携带 `idempotency_key` 时同样走幂等与长度校验 |
 
 约束：
