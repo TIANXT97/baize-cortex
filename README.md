@@ -61,6 +61,16 @@
 - **职责**：系统的夜间去噪与认知淬火引擎。
 - **机制**：凌晨无监督拉网回放，将草稿流中具备相变特征的议题折叠抽象进 Living State，将 90% 瞬态日志无损冷归档压缩存盘，保持活跃记忆库容恒定平衡。
 
+#### 显式笔记归哪张卡？（#130 第一阶段，PR #131）
+
+只有私聊来源（`source_scope='dm'`）的显式笔记参与归卡。群聊或来源不明的笔记即使带锚点，也不交给模型选卡、不写卡。
+
+- **开头指定项目**：`cortex_add` 的正文以 `proj:项目名` 开头且唯一命中有效卡时，仍可当场写卡，无需模型确认。锚点未知或有歧义时暂缓，不猜测目标。
+- **无锚点**：卡名和别名只提供候选，不能直接写卡。例如「设备验收通过，附件存放在 FileBox」中的 FileBox 只是附件位置。夜间整理需要 System 2 确认事实主体；没有名称候选时，模型仍可从有效卡目录选卡。
+- **默认只给建议**：`CORTEX_FACT_ROUTING` 默认为 `log`，模型选卡成功也只记录建议，未开放无锚点自动写入。创建时间无效、距创建已超过 14 个整天（满 15 天起）、模型不可用或调用失败、无法确定主体或选择与候选不符时，暂缓归卡并保留原记录。
+
+本阶段不涉及普通对话提炼、历史回填或新旧事实冲突解决。详见[架构文档 §2.4](docs/ARCHITECTURE.md#24-layer-3-慢波合成睡眠-dream-consolidation)。
+
 ---
 
 ## ⚡ 双系统协同：System 1 (直觉) + System 2 (深思)
@@ -100,7 +110,8 @@ pip install -r requirements.txt
 |---|---|---|
 | `CORTEX_DAY_JUDGE` | 白天判定器的结果能否写进正式记忆。只有等于 `apply` 才保留白天的 approval / rejection | `log_only`：approval / rejection 降为普通行，原判定记入 `reason` 列；`GET /health` 的 `day_judge` 字段回显当前模式 |
 | `CORTEX_BATCH_JUDGE` | 夜间批量判研总开关，`1` / `true` / `on` 开启 | 关闭 |
-| `CORTEX_LLM_URL`、`CORTEX_LLM_KEY` | System 2（慢波合成、批量判研、candidate 核实）使用的 OpenAI 兼容网关地址与密钥，需同时设置 | 慢波合成降级为正则规则；批量判研与 candidate 核实不运行 |
+| `CORTEX_LLM_URL`、`CORTEX_LLM_KEY` | System 2（慢波合成、批量判研、candidate 核实）使用的 OpenAI 兼容网关地址与密钥，需同时设置 | 定案抽取降级为正则规则；无锚点显式笔记暂缓归卡；批量判研与 candidate 核实不运行 |
+| `CORTEX_FACT_ROUTING` | 控制模型选卡结果是否进入写卡流程，不影响合法开头锚点直达 | `log`，只记录建议 |
 | `CORTEX_REASONING_MODEL` | System 2 使用的模型名 | 使用代码内置默认值（见 `baize/intelligence/phase_detector.py`） |
 | `CORTEX_AGENT_TOKENS` | 凭据表，格式 `token:agent_id,token2:agent_id2` | 不校验，所有写入归属 `default` |
 | `CORTEX_ALLOW_ADMIN_SEED` | 是否放行 `POST /v1/admin/seed`，`1` / `true` / `on` 放行 | 拒绝（403） |
@@ -309,7 +320,7 @@ Hermes 的 `MEMORY.md`（2200 字符）和 `USER.md`（1375 字符）有硬上�
 - **分类**：用跟夜间整理同一个 System 2 客户端逐条判断「规则」还是「知识」。模型报错、超时、返回解析不了的条目这次不动，下次再试；每次外迁最多调 10 次模型（`MAX_MODEL_CALLS`）
 - **去向**：
   - 规则 → 常驻层（scope 固定 `dm`，`source=memory_migration`，`moved_from` 为原文件，`batch_id` 为本批），走 PR1 同一套校验。单条超 300 字符、含换行（常驻层按行注入，折行会改原文）、或写入会让常驻层超预算的，改按知识处理，报告写明原因（`rule_fallback`）。常驻层里已有一字不差的规则就复用，不重复写，回滚时也不会撤掉它
-  - 知识 → 一条 `explicit_addition` 事实，原文不做 NFKC 归一（要求一字不差），`reason` 为 `moved_from=<文件>;batch=<batch_id>`，进待归卡队列，由夜间整理按 #95 / #104 的规则归卡
+  - 知识 → 一条 `explicit_addition` 事实，原文不做 NFKC 归一（要求一字不差），`reason` 为 `moved_from=<文件>;batch=<batch_id>`，进待归卡队列。夜间整理仍须核验私聊来源，不能仅凭文件名或锚点认定为私聊
   - `USER.md` 来的：规则一律 `dm`（`moved_from=USER.md` 的规则不允许标 `group_ok`）；知识开头带 `proj:user_profile` 锚点，只进这张私有卡。卡不存在、已停用或不是私有时，不带锚点进队列并在报告里写 `anchor_note`，不会自动建卡
   - 库里已有内容一字不差的镜像事实（`hermes_builtin_mirror`）：新写一条带 `moved_from` 的事实，并把镜像那条标过期（软删除），所以夜里只会归一次；回滚时把镜像那条恢复。不复用旧行，是因为镜像行没有 `moved_from`，`USER.md` 的知识还需要锚点，改旧行的内容比新写加过期更难回滚
 - **顺序与安全**（任何一步失败，记忆文件都不动，已写的库内副本会撤销）：① 备份到数据库同目录下的 `memory_backups/`，文件名带 `batch_id`，权限 0600，保留 14 天，过期的顺手清掉；② 写库并提交，逐条读回确认一字不差；③ 对 `<文件名>.lock` 加 `flock`（与 Hermes 同一把锁；锁文件不存在就按 0600 创建并 chown 成记忆文件的属主；用 `LOCK_NB` 轮询最多 30 秒，不会永远挂住），锁内重读，只删本批迁走且仍一字不差存在的条目，其余（包括 Hermes 这期间新写的）原样保留，在这期间被 Hermes 改动或删除的条目，对应的库内副本撤销；④ 写同目录临时文件再 `os.replace`，新文件 chown / chmod 回原来的 uid / gid / mode（cortex 以 root 运行时记忆文件属于另一个用户，不改回 Hermes 会读不了）；⑤ 写完重量字数写进报告
@@ -370,6 +381,7 @@ baize-cortex/
 │   │   ├── temporal_graph.py  # Layer 2: 双时态图谱与有效子图切片
 │   │   ├── scratchpad.py      # Layer 0: 瞬态草稿流
 │   │   ├── consolidator.py    # Layer 3: 夜间慢波睡眠合成引擎 (三段式: 锁内快照 / 锁外调模型 / 锁内复查回写, 整理互斥)
+│   │   ├── fact_router.py     # 开头锚点解析、名称候选排序与模型选卡结果校验
 │   │   ├── normalization.py   # 内容规范化与幂等键 (客户端/服务端共用)
 │   │   ├── supersession.py    # supersedes_id 校验与旧记录失效
 │   │   ├── visibility.py      # Issue #72: 会话范围 (dm/group) 判定与活体卡群聊可见性
@@ -413,6 +425,7 @@ baize-cortex/
 │   ├── test_issue83_seed_guard_and_system2_entries.py # Issue #83: seed 默认拒绝与三个整理入口共用 System 2 配置
 │   ├── test_issue84_plan_node_trace.py # Issue #84: 方案节点追溯与兜底续走 (含群聊闸)
 │   ├── test_issue87_consolidate_out_of_lock.py # Issue #87: 整理调模型不持全局锁、复查回写、整理互斥与 dry_run
+│   ├── test_issue130_explicit_subject_routing.py # Issue #130: 显式笔记的主体确认与暂缓条件
 │   ├── test_issue105_resident_layer.py # Issue #105: 常驻层 (校验 / 增查改删与历史 / 预算 / 群聊只给 group_ok / 插件取块 / 导入脚本)
 │   ├── test_issue105_pr2_*.py      # Issue #105 PR2: 外迁 (字数 / 阈值 / 挑选 / 备份 / 权限属主 / 回滚)、触发点与写失败兜底、与 Hermes 抢锁并发、常驻层合并降级
 │   ├── test_issue75_day_judge_log_only.py # Issue #75: 白天判定器只记日志 (CORTEX_DAY_JUDGE) 与草稿行软清理
@@ -450,6 +463,7 @@ baize-cortex/
 - [x] **Issue #84: 方案节点追溯与兜底续走** —— 问题里带已作废方案原话时，顺着 `decided_as` 边（含已失效）追溯到现役卡并返回现行方案；追溯不到继续走后面的兜底层；#108 起仅显式 DM 可进入该路径
 - [x] **Issue #87: 整理调模型挪出全局锁** —— 整理改为三段（锁内快照、锁外调模型、锁内复查回写），卡片或来源行被改过则整组跳过；整理专用非阻塞互斥，重复触发返回 `busy`；`dry_run` 同样走三段式
 - [x] **Issue #105 PR1: 常驻层** —— 新表 `resident_rules` 与历史表、`/v1/resident*` 读写接口（写接口带 `dry_run`）、`group_ok` 写入校验（拦 IP / 路径 / 主机端口 / URL / 凭据，`USER.md` 来源不得标 `group_ok`）、私聊 1500 / 群聊 600 字符预算与 report、插件 `resident_block`（`system_prompt_block` 委托）、人审清单导入脚本；`MEMORY.md` / `USER.md` 自动外迁留给 PR2
+- [x] **Issue #130 第一阶段：显式笔记归卡（PR #131）** —— 私聊开头锚点保留直达；无锚点时由 System 2 确认主体，默认只记录建议
 - [x] **README 快速开始** —— 安装、环境变量、启动、定时任务、插件部署与升级说明
 - [ ] **Issue #64: System 2 批量判研准召定线与慢波 candidate 闭环** —— 已完成 PR #65（只读评测引擎 judge_eval、布尔校验/标签保留契约硬化）与 PR #68（提示词定案与事实边界对齐）；NAS 侧黄金集复核已完成，PR #70（提示词 v3，草稿）实测三轮准确率 73%~74%，未达 95% 准入线，事实候选留存仍不稳；`CORTEX_BATCH_JUDGE` 继续保持 off，待准召达标后再受控启用
 - [ ] **后续: 全量生产平滑割接** —— 现役存量数据提纯与全场景持续演化(原路线图中的 Phase 6 编号已被别名提纯占用,此项改为不编号待排期)
