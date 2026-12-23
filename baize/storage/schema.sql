@@ -22,6 +22,15 @@ CREATE TABLE IF NOT EXISTS scratchpad_log (
 CREATE INDEX IF NOT EXISTS idx_scratchpad_session ON scratchpad_log(session_id);
 CREATE INDEX IF NOT EXISTS idx_scratchpad_phase ON scratchpad_log(phase_hint) WHERE phase_hint IS NOT NULL;
 
+CREATE TABLE IF NOT EXISTS scratchpad_routing (
+    log_id INTEGER PRIMARY KEY REFERENCES scratchpad_log(id) ON DELETE CASCADE,
+    input_hash TEXT NOT NULL,
+    attempts INTEGER NOT NULL CHECK (attempts > 0),
+    last_outcome TEXT NOT NULL,
+    last_attempt_at TEXT NOT NULL,
+    next_retry_at TEXT NOT NULL
+);
+
 -- ============================================================================
 -- Layer 1: 项目活体状态卡 (Living State Vault)
 -- 系统最高优先级现役权威真理，一项目一卡，硬上限 20~30 个实体

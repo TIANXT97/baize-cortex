@@ -328,7 +328,11 @@ def test_per_run_cap_of_ten_calls_counts_failures_and_leaves_the_rest_hot():
                 assert [_item(report, i)["reason"] for i in ids[10:]] == ["model_cap", "model_cap"]
                 assert living.get_state(GENERAL) is None
                 again = _run(consolidator, "apply")
-                assert again["routing"]["summary"]["model_calls"] == (2 if label == "picks" else 10)
+                assert again["routing"]["summary"]["model_calls"] == 2 and len(llm.calls) == 12
+                assert [item["id"] for item in again["routing"]["items"] if item["model_attempted"]] == ids[10:]
+                if label == "raises":
+                    assert again["routing"]["summary"]["pending_reasons"] == {"model_retry_wait": 10, "model_failed": 2}
+                    assert _hot(conn) == ids
             finally:
                 conn.close()
 
