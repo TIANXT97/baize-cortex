@@ -242,6 +242,69 @@ def test_missing_timestamp_and_fresh_fact_can_be_processed_in_the_same_run():
         assert len(llm.calls) == 1
 
 
+def test_age_days_rejects_non_strings_empty_and_malformed_timestamps():
+    stamps = (
+        None, "", "not-a-timestamp", 1797912345, 0, 1797912345.5, True, False,
+        b"2026-12-20 12:00:00", bytearray(b"2026-12-20 12:00:00"),
+        memoryview(b"2026-12-20 12:00:00"), [], {}, (), object(),
+    )
+    with mock.patch.object(consolidator_module, "datetime", _Clock):
+        for stamp in stamps:
+            assert consolidator_module._age_days(stamp) is None, stamp
+        assert consolidator_module._age_days("2026-12-20 12:00:00") == 0
+        assert consolidator_module._age_days("2026-12-06 12:00:00") == 14
+
+
+def test_invalid_timestamp_types_stay_pending_without_model_writes_or_archive():
+    stamps = (1797912345, 1797912345.5, 0, True, b"2026-12-20 12:00:00", None, "", "not-a-timestamp")
+    for stamp in stamps:
+        llm = _LLM()
+        with _env(llm) as (conn, scratchpad, living, consolidator):
+            log_id = _add(conn, scratchpad, SUBJECT, created_at=stamp)
+            before = conn.execute("SELECT * FROM scratchpad_log WHERE id = ?", (log_id,)).fetchone()
+            states_before = [living.get_state(entity) for entity in (LIBRARY, DEVICE, OTHER)]
+            for attempt in range(2):
+                report = consolidator.run_consolidation()
+                _assert_pending(conn, living, report, log_id, "invalid_created_at")
+                assert _item(report, log_id)["age_days"] is None
+                assert report["routing"]["summary"]["model_calls"] == 0 and llm.calls == []
+                assert conn.execute("SELECT * FROM scratchpad_log WHERE id = ?", (log_id,)).fetchone() == before
+                assert [living.get_state(entity) for entity in (LIBRARY, DEVICE, OTHER)] == states_before
+                assert not os.path.exists(consolidator.archive_dir)
+
+
+def test_mixed_timestamp_types_preserve_invalid_rows_and_process_only_valid_facts():
+    llm = _LLM()
+    with _env(llm) as (conn, scratchpad, living, consolidator):
+        first = _add(conn, scratchpad, SUBJECT)
+        stamps = (1797912345, 1797912345.5, 0, True, b"2026-12-20 12:00:00", None, "", "not-a-timestamp")
+        invalid = [
+            _add(conn, scratchpad, f"FileBox 的历史上传限制 {position}。", created_at=stamp)
+            for position, stamp in enumerate(stamps)
+        ]
+        last = _add(conn, scratchpad, "FileBox 的上传并发数为 4。")
+        before = [conn.execute("SELECT * FROM scratchpad_log WHERE id = ?", (log_id,)).fetchone() for log_id in invalid]
+        report = consolidator.run_consolidation()
+        for log_id in invalid:
+            item = _item(report, log_id)
+            assert item["decision"] == "pending" and item["reason"] == "invalid_created_at"
+            assert item["target"] is None and item["via"] is None and item["age_days"] is None
+        for log_id in (first, last):
+            item = _item(report, log_id)
+            assert item["decision"] == "written" and item["via"] == "model" and item["target"] == LIBRARY
+        assert conn.execute("SELECT * FROM scratchpad_log ORDER BY id").fetchall() == before
+        assert [fact["id"] for fact in _facts(living, LIBRARY)] == [first, last]
+        assert _facts(living, DEVICE) == [] and _facts(living, OTHER) == []
+        assert report["archived_logs"] == 2 and report["routing"]["summary"]["model_calls"] == 2
+        assert len(llm.calls) == 2 and all("历史上传限制" not in user for system, user in llm.calls)
+        with gzip.open(report["archive_file"], "rt", encoding="utf-8") as archive:
+            assert [json.loads(line)["id"] for line in archive] == [first, last]
+        again = consolidator.run_consolidation()
+        assert again["archived_logs"] == 0 and again["archive_file"] is None
+        assert conn.execute("SELECT * FROM scratchpad_log ORDER BY id").fetchall() == before
+        assert [fact["id"] for fact in _facts(living, LIBRARY)] == [first, last] and len(llm.calls) == 2
+
+
 def test_group_and_unknown_scopes_never_reach_model_or_card_even_with_anchor():
     for scope in ("group", None):
         for text in (SUBJECT, "proj:library 上传大小为 20 MB。"):

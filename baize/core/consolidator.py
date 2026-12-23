@@ -128,9 +128,11 @@ def _anchor_names(state: Dict[str, Any]) -> List[str]:
     ]
 
 
-def _age_days(created_at: Optional[str]) -> Optional[int]:
+def _age_days(created_at: Any) -> Optional[int]:
+    if not isinstance(created_at, str):
+        return None
     try:
-        created = datetime.strptime(created_at or "", _TIME_FORMAT).replace(tzinfo=timezone.utc)
+        created = datetime.strptime(created_at, _TIME_FORMAT).replace(tzinfo=timezone.utc)
     except ValueError:
         return None
     return max(0, (datetime.now(timezone.utc) - created).days)
@@ -698,7 +700,9 @@ class DreamConsolidator:
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
-        for log in sorted(logs, key=lambda item: (item["created_at"] or "", item["id"])):
+        for log in sorted(logs, key=lambda item: (
+            item["created_at"] if isinstance(item["created_at"], str) else "", item["id"],
+        )):
             scope_reason = _source_scope_skip_reason(log)
             if scope_reason:
                 skipped.append({"id": log["id"], "kind": "source_scope", "reason": scope_reason})
