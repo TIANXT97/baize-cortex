@@ -50,6 +50,8 @@ _DELETE_CHUNK = 500
 _STALE_DAYS = 14
 _CONFLICT_REASON = "attribute_conflict"
 _CONFLICT_SKIP_REASON = "同一张卡同一属性取值冲突,缺少明确取代证据,暂缓固化"
+_UNPARSED_REASON = "attribute_unparsed"
+_UNPARSED_SKIP_REASON = "可变状态无法解析属性,保守暂缓固化"
 _BACKLOG_WARNING = 20
 _PREVIEW_MAX = 80
 _ROUTE_MODEL_MAX_PER_RUN = 10
@@ -333,22 +335,39 @@ class _FactConflictGuard:
     def names_for(self, entity_id: str) -> List[str]:
         return self.names.get(entity_id, [entity_id.split(":", 1)[-1]])
 
-    def check(self, entity_id: str, fact: Dict[str, Any]) -> bool:
+    def check(
+        self, entity_id: str, fact: Dict[str, Any], *, conservative_unparsed: bool = True,
+    ) -> Optional[str]:
         names = self.names_for(entity_id)
         new_claims = claims_from_fact(fact, names)
-        if not new_claims:
-            return False
-        conflicts = [
+        current = [
             existing for existing in self.facts.get(entity_id, [])
             if existing.get("id") != fact.get("id")
-            and claims_conflict(new_claims, claims_from_fact(existing, names))
         ]
-        if not conflicts:
-            return False
-        supersedes = fact.get("supersedes_id")
-        if not isinstance(supersedes, int) or isinstance(supersedes, bool):
-            return True
-        return not all(existing.get("id") == supersedes for existing in conflicts)
+        if not new_claims:
+            if conservative_unparsed and is_mutable_state(fact.get("text"), names):
+                if any(is_mutable_state(existing.get("text"), names) for existing in current):
+                    return _UNPARSED_REASON
+            return None
+        conflicts = []
+        unparsed_existing = False
+        for existing in current:
+            existing_claims = claims_from_fact(existing, names)
+            if not existing_claims:
+                if conservative_unparsed and is_mutable_state(existing.get("text"), names):
+                    unparsed_existing = True
+                continue
+            if claims_conflict(new_claims, existing_claims):
+                conflicts.append(existing)
+        if conflicts:
+            supersedes = fact.get("supersedes_id")
+            if not isinstance(supersedes, int) or isinstance(supersedes, bool):
+                return _CONFLICT_REASON
+            if not all(existing.get("id") == supersedes for existing in conflicts):
+                return _CONFLICT_REASON
+        if unparsed_existing:
+            return _UNPARSED_REASON
+        return None
 
     def accept(self, entity_id: str, fact: Dict[str, Any]) -> None:
         current = self.facts.setdefault(entity_id, [])
@@ -931,7 +950,7 @@ class DreamConsolidator:
             next_retry_at = retry.next_retry_at if retry and route["reason"] == "model_retry_wait" else None
 
             fact: Optional[Dict[str, Any]] = None
-            conflict = False
+            guard_reason: Optional[str] = None
             if route["target"] is not None:
                 fact = {
                     "id": log["id"], "text": log["raw_text"], "category": log.get("category"),
@@ -942,18 +961,21 @@ class DreamConsolidator:
                 supersedes_id = log.get("supersedes_id")
                 if isinstance(supersedes_id, int) and not isinstance(supersedes_id, bool):
                     fact["supersedes_id"] = supersedes_id
-                conflict = guard.check(route["target"], fact)
+                guard_reason = guard.check(
+                    route["target"], fact, conservative_unparsed=route["via"] != "anchor",
+                )
 
-            if conflict:
+            if guard_reason:
                 detail = {
                     "model_attempted": attempted, "next_retry_at": next_retry_at,
                     "ranked": route["ranked"], "anchor_note": route["note"], "anchor_name": route["anchor_name"],
                     "name_result": route["name_result"], "model_answer": route["model_answer"],
                 }
-                skipped.append({"id": log["id"], "kind": "deferred", "reason": _CONFLICT_SKIP_REASON})
+                skip_reason = _CONFLICT_SKIP_REASON if guard_reason == _CONFLICT_REASON else _UNPARSED_SKIP_REASON
+                skipped.append({"id": log["id"], "kind": "deferred", "reason": skip_reason})
                 routing.add(
                     log, "explicit", "pending", target=route["target"], via=route["via"],
-                    reason=_CONFLICT_REASON, **detail,
+                    reason=guard_reason, **detail,
                 )
                 continue
 
@@ -1077,11 +1099,15 @@ class DreamConsolidator:
             supersedes_id = log.get("supersedes_id")
             if isinstance(supersedes_id, int) and not isinstance(supersedes_id, bool):
                 fact["supersedes_id"] = supersedes_id
-            if guard.check(route["target"], fact):
-                report["skipped"].append({"id": log["id"], "reason": _CONFLICT_SKIP_REASON})
+            guard_reason = guard.check(
+                route["target"], fact, conservative_unparsed=route["via"] != "anchor",
+            )
+            if guard_reason:
+                skip_reason = _CONFLICT_SKIP_REASON if guard_reason == _CONFLICT_REASON else _UNPARSED_SKIP_REASON
+                report["skipped"].append({"id": log["id"], "reason": skip_reason})
                 routing.add(
                     log, "candidate", "pending", target=route["target"], via=route["via"],
-                    reason=_CONFLICT_REASON, **detail,
+                    reason=guard_reason, **detail,
                 )
                 continue
             if route["via"] == "name" and routing.mode != ROUTING_APPLY:

@@ -20,9 +20,21 @@ _CJK_KV_RE = re.compile(
 _MARKERS = sorted({
     "已限制为", "限制为", "已调整为", "调整为", "已更新为", "更新为", "已修改为", "修改为",
     "已设置为", "设置为", "已设为", "设为", "已改为", "改为", "已改成", "改成", "配置为", "配置成",
-    "设定为", "保持为", "当前为", "现为", "等于", "为", "是",
+    "设定为", "保持为", "当前为", "现为", "等于", "运行在", "部署在", "监听在", "绑定在", "绑定到",
+    "切换为", "切换到", "替换为", "替换成", "升级为", "升级到", "限制在", "换成",
+    "使用", "采用", "选用", "限制", "上限", "为", "是",
 }, key=len, reverse=True)
 _MARKER_RE = re.compile("|".join(re.escape(marker) for marker in _MARKERS))
+_MARKER_ATTR_OVERRIDE = {
+    "使用": "模型", "采用": "模型", "选用": "模型",
+    "运行在": "地址", "部署在": "地址", "监听在": "地址", "绑定在": "地址", "绑定到": "地址",
+    "切换为": "模型", "切换到": "模型", "替换为": "模型", "替换成": "模型", "升级为": "模型",
+    "升级到": "模型", "换成": "模型",
+}
+_ALWAYS_SEMANTIC_MARKERS = frozenset({"使用", "采用", "选用"})
+_MARKER_FALLBACK_ATTR = {
+    "限制": "限制", "限制为": "限制", "上限": "上限", "为": "配置", "是": "配置",
+}
 _EN_COPULA_RE = re.compile(
     r"(?P<attr>[A-Za-z][A-Za-z0-9_.\- ]{1,40}?)\s+(?:is|are|uses?|set to|changed to|now|becomes?)\s+"
     r"(?P<val>[^\s,;.]+(?:\s+[^\s,;.]+){0,2})",
@@ -34,7 +46,7 @@ _NON_VALUES = frozenset({
     "已记录", "已确认", "已定", "已发布", "已完成", "已改", "完成", "待定", "未知", "无", "none", "null",
 })
 _MUTABLE_RE = re.compile(
-    r"模型|端口|配置|参数|阈值|上限|大小|版本|开关|地址|路径|策略|设置|速率|并发|超时|限额|配额|"
+    r"模型|端口|配置|参数|阈值|上限|大小|版本|开关|地址|路径|设置|速率|并发|超时|限额|配额|"
     r"默认|当前|目前|使用|采用|启用|关闭|开启|改用|改为|改成|调整|指向|绑定|运行中|状态|限制|内存|磁盘|cpu|gpu"
 )
 
@@ -115,10 +127,24 @@ def extract_claims(text: object, known_names: Iterable[str] = ()) -> List[Claim]
             add(match.group("attr"), match.group("val"))
         markers = [match for match in _MARKER_RE.finditer(clause) if _valid_marker(clause, match)]
         for match in reversed(markers):
+            marker = match.group(0)
             attr = clause[:match.start()]
             value = clause[match.end():]
-            if attr.strip() and value.strip():
-                add(attr, value)
+            if not value.strip():
+                continue
+            override = _MARKER_ATTR_OVERRIDE.get(marker)
+            if marker in _ALWAYS_SEMANTIC_MARKERS:
+                claim = normalize_claim(override, value)
+            elif override and not _normalize_attr(attr, known_names):
+                claim = normalize_claim(override, value)
+            else:
+                claim = normalize_claim(attr, value, known_names)
+                if not claim and _MARKER_FALLBACK_ATTR.get(marker):
+                    claim = normalize_claim(_MARKER_FALLBACK_ATTR[marker], value)
+            if claim:
+                if claim not in seen:
+                    seen.add(claim)
+                    claims.append(claim)
                 break
     return claims
 

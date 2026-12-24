@@ -4,6 +4,7 @@ import json
 import os
 
 from baize.core.consolidator import DreamConsolidator
+from baize.core.fact_conflicts import claims_conflict, extract_claims
 from baize.core.living_state import LivingStateManager
 from baize.storage.db import init_db
 from tests import test_issue130_explicit_subject_routing as fixture
@@ -288,6 +289,93 @@ def test_candidate_mutable_state_uses_same_time_and_conflict_guard():
         assert fixture._item(report, fresh_conflict)["reason"] == "attribute_conflict"
         assert fixture._item(report, stale)["decision"] == "pending"
         assert fixture._item(report, stale)["reason"] == "stale"
+
+
+def test_natural_language_state_conflicts_are_parsed():
+    pairs = [
+        ("FileBox 使用 DeepSeek-V4.1-Flash。", "FileBox 使用 Qwen3.8-27B。"),
+        ("服务器运行在 192.0.2.1。", "服务器运行在 192.0.2.2。"),
+        ("附件上传大小限制 20 MB。", "附件上传大小限制 50 MB。"),
+    ]
+    for old_text, new_text in pairs:
+        for names in ((), ("FileBox",)):
+            old_claims = extract_claims(old_text, names)
+            new_claims = extract_claims(new_text, names)
+            assert old_claims and new_claims, (old_text, new_text, names)
+            assert claims_conflict(old_claims, new_claims), (old_text, new_text, names, old_claims, new_claims)
+
+
+def test_natural_language_state_conflicts_are_deferred_in_consolidation():
+    pairs = [
+        ("FileBox 使用 DeepSeek-V4.1-Flash。", "FileBox 使用 Qwen3.8-27B。"),
+        ("服务器运行在 192.0.2.1。", "服务器运行在 192.0.2.2。"),
+        ("附件上传大小限制 20 MB。", "附件上传大小限制 50 MB。"),
+    ]
+    for old_text, new_text in pairs:
+        llm = fixture._LLM(LIBRARY)
+        with fixture._env(llm, "apply") as (conn, scratchpad, living, consolidator):
+            old = fixture._add(conn, scratchpad, old_text, age=2)
+            first = consolidator.run_consolidation()
+            assert fixture._item(first, old)["decision"] == "written"
+            assert [fact["id"] for fact in _facts(living, LIBRARY)] == [old]
+            new = fixture._add(conn, scratchpad, new_text, age=0)
+            report = consolidator.run_consolidation()
+            item = fixture._item(report, new)
+            assert item["decision"] == "pending" and item["reason"] == "attribute_conflict", (old_text, new_text, item)
+            assert item["target"] == LIBRARY
+            assert [fact["id"] for fact in _facts(living, LIBRARY)] == [old]
+            assert conn.execute("SELECT id FROM scratchpad_log WHERE id = ?", (new,)).fetchone() == (new,)
+            assert report["archived_logs"] == 0
+
+
+def test_same_sentence_different_attributes_are_not_falsely_blocked():
+    left = extract_claims("FileBox 使用 DeepSeek-V4.1-Flash，端口配置为 8080。", ("FileBox",))
+    right = extract_claims("FileBox 使用 DeepSeek-V4.1-Flash，附件上传大小限制 20 MB。", ("FileBox",))
+    assert len(left) >= 2 and len(right) >= 2, (left, right)
+    assert not claims_conflict(left, right), (left, right)
+
+    multi_old = extract_claims("FileBox 使用 DeepSeek-V4.1-Flash，附件上传大小限制 20 MB。", ("FileBox",))
+    multi_new = extract_claims("FileBox 使用 Qwen3.8-27B，附件上传大小限制 20 MB。", ("FileBox",))
+    assert claims_conflict(multi_old, multi_new)
+
+    llm = fixture._LLM(LIBRARY)
+    with fixture._env(llm, "apply") as (conn, scratchpad, living, consolidator):
+        first = fixture._add(conn, scratchpad, "FileBox 使用 DeepSeek-V4.1-Flash，端口配置为 8080。", age=2)
+        assert consolidator.run_consolidation()["archived_logs"] == 1
+        second = fixture._add(conn, scratchpad, "FileBox 使用 DeepSeek-V4.1-Flash，附件上传大小限制 20 MB。", age=0)
+        report = consolidator.run_consolidation()
+        assert fixture._item(report, second)["decision"] == "written"
+        assert [fact["id"] for fact in _facts(living, LIBRARY)] == [first, second]
+
+
+def test_unparsable_mutable_state_is_conservatively_deferred():
+    llm = fixture._LLM(LIBRARY)
+    with fixture._env(llm, "apply") as (conn, scratchpad, living, consolidator):
+        old = fixture._add(conn, scratchpad, "FileBox 使用 DeepSeek-V4.1-Flash。", age=2)
+        assert consolidator.run_consolidation()["archived_logs"] == 1
+        unparsed = fixture._add(conn, scratchpad, "FileBox 当前状态有变化。", age=0)
+        report = consolidator.run_consolidation()
+        item = fixture._item(report, unparsed)
+        assert item["decision"] == "pending" and item["reason"] == "attribute_unparsed", item
+        assert [fact["id"] for fact in _facts(living, LIBRARY)] == [old]
+        assert conn.execute("SELECT id FROM scratchpad_log WHERE id = ?", (unparsed,)).fetchone() == (unparsed,)
+        assert report["archived_logs"] == 0
+        assert report["routing"]["summary"]["pending_reasons"] == {"attribute_unparsed": 1}
+
+    llm = fixture._LLM(LIBRARY)
+    with fixture._env(llm, "apply") as (conn, scratchpad, living, consolidator):
+        living.update_decision(
+            LIBRARY, "资料存储", "保持现有存储策略",
+            metadata={"aliases": ["FileBox"], "facts": [{"id": 9001, "text": "FileBox 当前状态有变化。",
+                                                          "created_at": "2026-12-18 12:00:00"}]},
+        )
+        fresh = fixture._add(conn, scratchpad, "FileBox 使用 Qwen3.8-27B。", age=0)
+        report = consolidator.run_consolidation()
+        item = fixture._item(report, fresh)
+        assert item["decision"] == "pending" and item["reason"] == "attribute_unparsed", item
+        assert [fact["id"] for fact in _facts(living, LIBRARY)] == [9001]
+        assert conn.execute("SELECT id FROM scratchpad_log WHERE id = ?", (fresh,)).fetchone() == (fresh,)
+        assert report["archived_logs"] == 0
 
 
 if __name__ == "__main__":
