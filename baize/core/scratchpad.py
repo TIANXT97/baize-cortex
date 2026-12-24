@@ -423,7 +423,7 @@ class ScratchpadManager:
         rows = self.conn.execute(
             """
             SELECT id, session_id, role, raw_text, phase_hint, noul_score, created_at,
-                   expired_at, category, reason, source_scope
+                   expired_at, category, reason, source_scope, supersedes_id
             FROM scratchpad_log
             WHERE phase_hint IS NOT NULL
               AND (? IS NULL OR date(created_at) = ?)
@@ -431,7 +431,10 @@ class ScratchpadManager:
             """,
             (date_str, date_str),
         ).fetchall()
-        return [{**_row_to_log(r), "expired_at": r[7], "category": r[8], "reason": r[9], "source_scope": r[10]} for r in rows]
+        return [{
+            **_row_to_log(r), "expired_at": r[7], "category": r[8], "reason": r[9],
+            "source_scope": r[10], "supersedes_id": r[11],
+        } for r in rows]
 
 
 def _purge_filter(
