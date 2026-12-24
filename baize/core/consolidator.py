@@ -20,6 +20,7 @@ from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
 
+from baize.core.fact_conflicts import claims_conflict, claims_from_fact, is_mutable_state
 from baize.core.fact_router import (
     RESERVED_ENTITIES, ROUTING_APPLY, anchor_key, anchor_map_of, fact_routing_mode, is_exploratory,
     leading_anchor_name, parse_anchor, parse_route_answer, pick_winner, rank_entities, resolve_anchor,
@@ -47,6 +48,8 @@ _ALIAS_SPLIT_RE = re.compile(r"[,,、]")
 _LEADING_PUNCT = " \t\r\n:："
 _DELETE_CHUNK = 500
 _STALE_DAYS = 14
+_CONFLICT_REASON = "attribute_conflict"
+_CONFLICT_SKIP_REASON = "同一张卡同一属性取值冲突,缺少明确取代证据,暂缓固化"
 _BACKLOG_WARNING = 20
 _PREVIEW_MAX = 80
 _ROUTE_MODEL_MAX_PER_RUN = 10
@@ -148,6 +151,15 @@ def _merge_facts(current: Optional[Dict[str, Any]], new: List[Dict[str, Any]]) -
     existing = current["metadata"].get("facts", []) if current else []
     if not isinstance(existing, list):
         existing = []
+    superseded = {
+        fact.get("supersedes_id") for fact in new
+        if isinstance(fact, dict) and isinstance(fact.get("supersedes_id"), int)
+        and not isinstance(fact.get("supersedes_id"), bool)
+    }
+    existing = [
+        fact for fact in existing
+        if not (isinstance(fact, dict) and fact.get("id") in superseded)
+    ]
     seen = {fact.get("id") for fact in existing if isinstance(fact, dict)}
     return existing + [fact for fact in new if fact["id"] not in seen]
 
@@ -293,6 +305,58 @@ class _Snapshot:
             [(state["entity_id"], _anchor_names(state)) for state in self.routable]
             + [(plan["entity_id"], []) for plan in plans]
         )
+
+
+class _FactConflictGuard:
+    """Issue #130 phase 3:在当前卡事实与本轮已接受事实里检查同属性取值冲突。
+
+    只有新记录带 supersedes_id 且覆盖全部冲突旧事实时才算明确取代证据;
+    时间更晚本身不构成证据。
+    """
+
+    def __init__(self, snap: "_Snapshot"):
+        self.names: Dict[str, List[str]] = {}
+        self.facts: Dict[str, List[Dict[str, Any]]] = {}
+        for state in snap.routable:
+            entity_id = state["entity_id"]
+            aliases = state["metadata"].get("aliases", [])
+            self.names[entity_id] = [
+                name for name in [
+                    state.get("display_name"), entity_id.split(":", 1)[-1],
+                    *(aliases if isinstance(aliases, list) else []),
+                ]
+                if isinstance(name, str) and name
+            ]
+            raw = state["metadata"].get("facts", [])
+            self.facts[entity_id] = [fact for fact in raw if isinstance(fact, dict)] if isinstance(raw, list) else []
+
+    def names_for(self, entity_id: str) -> List[str]:
+        return self.names.get(entity_id, [entity_id.split(":", 1)[-1]])
+
+    def check(self, entity_id: str, fact: Dict[str, Any]) -> bool:
+        names = self.names_for(entity_id)
+        new_claims = claims_from_fact(fact, names)
+        if not new_claims:
+            return False
+        conflicts = [
+            existing for existing in self.facts.get(entity_id, [])
+            if existing.get("id") != fact.get("id")
+            and claims_conflict(new_claims, claims_from_fact(existing, names))
+        ]
+        if not conflicts:
+            return False
+        supersedes = fact.get("supersedes_id")
+        if not isinstance(supersedes, int) or isinstance(supersedes, bool):
+            return True
+        return not all(existing.get("id") == supersedes for existing in conflicts)
+
+    def accept(self, entity_id: str, fact: Dict[str, Any]) -> None:
+        current = self.facts.setdefault(entity_id, [])
+        supersedes = fact.get("supersedes_id")
+        if isinstance(supersedes, int) and not isinstance(supersedes, bool):
+            current[:] = [existing for existing in current if existing.get("id") != supersedes]
+        if not any(existing.get("id") == fact.get("id") for existing in current):
+            current.append(fact)
 
 
 def _route_catalog_entry(state: Dict[str, Any]) -> str:
@@ -507,11 +571,14 @@ class DreamConsolidator:
             log for log in phase_logs
             if log["phase_hint"] not in (EXPLICIT_HINT, CANDIDATE_HINT) and not log.get("expired_at")
         ], snap, routing=routing, skipped_source_scope=skipped_source_scope)
+        conflict_guard = _FactConflictGuard(snap)
         skipped = self._merge_explicit(
-            plans, explicit_logs, snap, routing, skipped_source_scope=skipped_source_scope
+            plans, explicit_logs, snap, routing, skipped_source_scope=skipped_source_scope,
+            conflict_guard=conflict_guard,
         )
         candidates = self._merge_candidates(
-            plans, candidate_logs, snap, routing, skipped_source_scope=skipped_source_scope
+            plans, candidate_logs, snap, routing, skipped_source_scope=skipped_source_scope,
+            conflict_guard=conflict_guard,
         )
         for plan in plans:
             if plan.get("facts"):
@@ -641,7 +708,7 @@ class DreamConsolidator:
             sources.update((log["id"], log) for log in snap.phase_logs if log["id"] in routing.retry_updates)
         ids = list(sources)
         fields = ("session_id", "role", "raw_text", "phase_hint", "noul_score", "created_at", "expired_at",
-                  "category", "reason", "source_scope")
+                  "category", "reason", "source_scope", "supersedes_id")
         live = {}
         for start in range(0, len(ids), _DELETE_CHUNK):
             chunk = ids[start:start + _DELETE_CHUNK]
@@ -812,13 +879,19 @@ class DreamConsolidator:
     def _merge_explicit(
         self, plans: List[Dict[str, Any]], logs: List[Dict[str, Any]], snap: _Snapshot, routing: _RoutingReport,
         *, skipped_source_scope: Optional[List[Dict[str, Any]]] = None,
+        conflict_guard: Optional[_FactConflictGuard] = None,
     ) -> List[Dict[str, Any]]:
         skipped: List[Dict[str, Any]] = []
+        guard = conflict_guard or _FactConflictGuard(snap)
         by_entity = {plan["entity_id"]: plan for plan in plans}
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
         now = datetime.now(timezone.utc).strftime(_TIME_FORMAT)
+        superseded_ids = {
+            log.get("supersedes_id") for log in logs
+            if isinstance(log.get("supersedes_id"), int) and not isinstance(log.get("supersedes_id"), bool)
+        }
 
         def queue_order(log: Dict[str, Any]) -> Tuple[str, int, int]:
             previous = snap.retries.get(log["id"])
@@ -835,7 +908,7 @@ class DreamConsolidator:
                     skipped_source_scope.append(_source_scope_skip_item(log, "explicit", scope_reason))
                 routing.add(log, "explicit", "pending", reason=scope_reason)
                 continue
-            if log.get("expired_at"):
+            if log.get("expired_at") or log["id"] in superseded_ids:
                 skipped.append({"id": log["id"], "kind": "superseded", "reason": "已被后续记录推翻(supersedes_id),不再固化"})
                 routing.add(log, "explicit", "superseded", reason="superseded")
                 continue
@@ -856,6 +929,34 @@ class DreamConsolidator:
             )
             attempted = routing.budget.calls > before
             next_retry_at = retry.next_retry_at if retry and route["reason"] == "model_retry_wait" else None
+
+            fact: Optional[Dict[str, Any]] = None
+            conflict = False
+            if route["target"] is not None:
+                fact = {
+                    "id": log["id"], "text": log["raw_text"], "category": log.get("category"),
+                    "reason": log.get("reason"), "created_at": log["created_at"],
+                }
+                if route["via"] in ("name", "model"):
+                    fact["routed_by"] = route["via"]
+                supersedes_id = log.get("supersedes_id")
+                if isinstance(supersedes_id, int) and not isinstance(supersedes_id, bool):
+                    fact["supersedes_id"] = supersedes_id
+                conflict = guard.check(route["target"], fact)
+
+            if conflict:
+                detail = {
+                    "model_attempted": attempted, "next_retry_at": next_retry_at,
+                    "ranked": route["ranked"], "anchor_note": route["note"], "anchor_name": route["anchor_name"],
+                    "name_result": route["name_result"], "model_answer": route["model_answer"],
+                }
+                skipped.append({"id": log["id"], "kind": "deferred", "reason": _CONFLICT_SKIP_REASON})
+                routing.add(
+                    log, "explicit", "pending", target=route["target"], via=route["via"],
+                    reason=_CONFLICT_REASON, **detail,
+                )
+                continue
+
             if attempted and not routing.dry_run and route["target"] and routing.mode == ROUTING_APPLY:
                 routing.confirmed[log["id"]] = _RouteRetry.after_call(input_hash, retry, "confirmed")
             elif attempted and not routing.dry_run:
@@ -890,23 +991,21 @@ class DreamConsolidator:
             )
             plan = self._plan_for(plans, by_entity, route["target"])
             plan["logs"].append(log)
-            fact = {
-                "id": log["id"], "text": log["raw_text"], "category": log.get("category"),
-                "reason": log.get("reason"), "created_at": log["created_at"],
-            }
-            if route["via"] in ("name", "model"):
-                fact["routed_by"] = route["via"]
+            assert fact is not None
             plan.setdefault("facts", []).append(fact)
+            guard.accept(route["target"], fact)
         return skipped
 
     def _merge_candidates(
         self, plans: List[Dict[str, Any]], logs: List[Dict[str, Any]], snap: _Snapshot, routing: _RoutingReport,
         *, skipped_source_scope: Optional[List[Dict[str, Any]]] = None,
+        conflict_guard: Optional[_FactConflictGuard] = None,
     ) -> Dict[str, Any]:
         """红线 1:candidate 经 System 2 二次核实——通过并入 facts,否决归档清退,不参与定案改写。"""
         report: Dict[str, Any] = {"verified": 0, "rejected": [], "skipped": []}
         if not logs:
             return report
+        guard = conflict_guard or _FactConflictGuard(snap)
         eligible_logs = []
         for log in logs:
             scope_reason = _source_scope_skip_reason(log)
@@ -932,6 +1031,16 @@ class DreamConsolidator:
             if log.get("expired_at"):
                 continue
             kind = CANDIDATE_DECISION if log.get("category") == CANDIDATE_DECISION else CANDIDATE_FACT
+            if is_mutable_state(log["raw_text"]):
+                age = _age_days(log.get("created_at"))
+                if age is None:
+                    report["skipped"].append({"id": log["id"], "reason": "创建时间无效,可变状态暂缓固化"})
+                    routing.add(log, "candidate", "pending", reason="invalid_created_at")
+                    continue
+                if age > _STALE_DAYS:
+                    report["skipped"].append({"id": log["id"], "reason": "距创建超过 14 天,可变状态暂缓固化"})
+                    routing.add(log, "candidate", "pending", reason="stale")
+                    continue
             if routing.budget.past_deadline:
                 report["skipped"].append({"id": log["id"], "reason": "本次整理的模型调用时间已用完,保留待下次"})
                 continue
@@ -956,13 +1065,6 @@ class DreamConsolidator:
                 })
                 routing.add(log, "candidate", "pending", reason=route["reason"], **detail)
                 continue
-            if route["via"] == "name" and routing.mode != ROUTING_APPLY:
-                report["skipped"].append({"id": log["id"], "reason": f"闸门为 log:名字匹配到 {route['target']},只记录,未写卡"})
-                routing.add(log, "candidate", "would_route", target=route["target"], via="name", **detail)
-                continue
-            routing.add(log, "candidate", routing.write_decision, target=route["target"], via=route["via"], **detail)
-            plan = self._plan_for(plans, by_entity, route["target"])
-            plan["logs"].append(log)
             fact = {
                 "id": log["id"], "text": log["raw_text"], "category": kind,
                 "reason": f"candidate:{log.get('reason') or 'verified'}",
@@ -972,7 +1074,25 @@ class DreamConsolidator:
                 fact["routed_by"] = "name"
             if verdict["subject"]:
                 fact["subject"] = verdict["subject"]
+            supersedes_id = log.get("supersedes_id")
+            if isinstance(supersedes_id, int) and not isinstance(supersedes_id, bool):
+                fact["supersedes_id"] = supersedes_id
+            if guard.check(route["target"], fact):
+                report["skipped"].append({"id": log["id"], "reason": _CONFLICT_SKIP_REASON})
+                routing.add(
+                    log, "candidate", "pending", target=route["target"], via=route["via"],
+                    reason=_CONFLICT_REASON, **detail,
+                )
+                continue
+            if route["via"] == "name" and routing.mode != ROUTING_APPLY:
+                report["skipped"].append({"id": log["id"], "reason": f"闸门为 log:名字匹配到 {route['target']},只记录,未写卡"})
+                routing.add(log, "candidate", "would_route", target=route["target"], via="name", **detail)
+                continue
+            routing.add(log, "candidate", routing.write_decision, target=route["target"], via=route["via"], **detail)
+            plan = self._plan_for(plans, by_entity, route["target"])
+            plan["logs"].append(log)
             plan.setdefault("facts", []).append(fact)
+            guard.accept(route["target"], fact)
             report["verified"] += 1
         return report
 
