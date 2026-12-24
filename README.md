@@ -77,6 +77,17 @@
 
 轮转只改变调用机会，不放宽来源、主体或时效要求，也不做历史回填。详见[架构文档 §2.4](docs/ARCHITECTURE.md#24-layer-3-慢波合成睡眠-dream-consolidation)。
 
+#### 同卡事实冲突、明确取代与可变状态暂缓（#130 第三阶段，PR #136）
+
+显式笔记和 candidate 事实写入卡片 `metadata.facts` 前，会先核对目标卡已有事实与本轮已接受事实，避免把同属性不同取值并排追加进现役事实：
+
+- **同属性冲突暂缓**：属性和取值由确定性规则解析（键值对、中文表述、英文系动词等，做 NFKC、大小写与标点归一）。同一张卡同一属性出现不同取值时，新记录暂缓并保留原草稿，报告原因 `attribute_conflict`。仅创建时间更晚不构成取代证据；同一轮里冲突保留较早记录、暂缓较晚记录；不同属性可以并存。
+- **明确取代**：只有新记录带整数 `supersedes_id` 且覆盖全部冲突旧事实时，才允许写入并把被取代旧事实从当前 `metadata.facts` 移除。旧事实仍留在卡片历史快照和原冷归档中可追溯；被取代的旧草稿记录以 `superseded` 留在热表，不随本次清退。重复整理不会重复写入。
+- **无法解析先保守暂缓**：文本算不出属性、但按可变状态关键词判断为可变状态，且目标卡已有可变状态事实时，暂缓报告 `attribute_unparsed`。合法开头锚点直达不触发这条保守解析，旧不可变事实照常写入；锚点文本若解析出同属性冲突，仍按冲突规则处理。
+- **无日期或超龄可变状态**：candidate 可变状态在 `created_at` 缺失或无法解析时暂缓 `invalid_created_at`，距创建超过 14 个整天（满 15 天起）时暂缓 `stale`，第 14 天仍可处理；这些记录不调核实模型、不写卡。非可变 candidate 与锚点直达不受这条新增时间限制；显式笔记既有 14 天 / 无效时间规则不变。
+
+暂缓项只留在原草稿流，不写卡、不清退、不归档，也不会把暂缓列表写进卡片 `metadata`。对暂缓项，`log` 模式与 `dry_run` 同样只报告，不写卡、不归档。能力已随 PR #136 合并，但生产默认仍是 `CORTEX_FACT_ROUTING=log`（只记建议）、`CORTEX_BATCH_JUDGE` 关闭：本能力不额外开放无锚点自动写卡、不开启批量判研、不做历史回填。冲突暂缓不等于判定旧事实错误或新事实正确，也不改写 `current_decision`。详见[架构文档 §2.4](docs/ARCHITECTURE.md#24-layer-3-慢波合成睡眠-dream-consolidation)。
+
 ---
 
 ## ⚡ 双系统协同：System 1 (直觉) + System 2 (深思)
@@ -388,6 +399,7 @@ baize-cortex/
 │   │   ├── scratchpad.py      # Layer 0: 瞬态草稿流
 │   │   ├── consolidator.py    # Layer 3: 夜间慢波睡眠合成引擎 (三段式: 锁内快照 / 锁外调模型 / 锁内复查回写, 整理互斥)
 │   │   ├── fact_router.py     # 开头锚点解析、名称候选排序与模型选卡结果校验
+│   │   ├── fact_conflicts.py  # Issue #130 第三阶段: 同属性取值冲突与可变状态解析 (纯函数)
 │   │   ├── normalization.py   # 内容规范化与幂等键 (客户端/服务端共用)
 │   │   ├── supersession.py    # supersedes_id 校验与旧记录失效
 │   │   ├── visibility.py      # Issue #72: 会话范围 (dm/group) 判定与活体卡群聊可见性
@@ -432,6 +444,7 @@ baize-cortex/
 │   ├── test_issue84_plan_node_trace.py # Issue #84: 方案节点追溯与兜底续走 (含群聊闸)
 │   ├── test_issue87_consolidate_out_of_lock.py # Issue #87: 整理调模型不持全局锁、复查回写、整理互斥与 dry_run
 │   ├── test_issue130_explicit_subject_routing.py # Issue #130: 显式笔记的主体确认与暂缓条件
+│   ├── test_issue130_phase3_conflicts.py # Issue #130 第三阶段: 同属性冲突、明确取代与可变状态暂缓
 │   ├── test_issue133_routing_fair_retry.py # Issue #133: 归卡轮转、退避、并发复查与写入顺序
 │   ├── test_issue105_resident_layer.py # Issue #105: 常驻层 (校验 / 增查改删与历史 / 预算 / 群聊只给 group_ok / 插件取块 / 导入脚本)
 │   ├── test_issue105_pr2_*.py      # Issue #105 PR2: 外迁 (字数 / 阈值 / 挑选 / 备份 / 权限属主 / 回滚)、触发点与写失败兜底、与 Hermes 抢锁并发、常驻层合并降级
@@ -472,6 +485,7 @@ baize-cortex/
 - [x] **Issue #105 PR1: 常驻层** —— 新表 `resident_rules` 与历史表、`/v1/resident*` 读写接口（写接口带 `dry_run`）、`group_ok` 写入校验（拦 IP / 路径 / 主机端口 / URL / 凭据，`USER.md` 来源不得标 `group_ok`）、私聊 1500 / 群聊 600 字符预算与 report、插件 `resident_block`（`system_prompt_block` 委托）、人审清单导入脚本；`MEMORY.md` / `USER.md` 自动外迁留给 PR2
 - [x] **Issue #130 第一阶段：显式笔记归卡（PR #131）** —— 私聊开头锚点保留直达；无锚点时由 System 2 确认主体，默认只记录建议
 - [x] **Issue #133：固定预算下轮转归卡（PR #134）** —— 无锚点显式事实跨轮保留尝试进度，到期重试；同卡本轮写入与归档仍按来源时间和 ID 排序
+- [x] **Issue #130 第三阶段：同属性冲突与可变状态暂缓（PR #136）** —— 落卡前核对同属性冲突，仅明确 `supersedes_id` 可取代；无日期 / 超龄与无法解析的可变状态保守暂缓，原草稿留存；能力已合并，生产仍为 `log`、批量判研关闭
 - [x] **README 快速开始** —— 安装、环境变量、启动、定时任务、插件部署与升级说明
 - [ ] **Issue #64: System 2 批量判研准召定线与慢波 candidate 闭环** —— 已完成 PR #65（只读评测引擎 judge_eval、布尔校验/标签保留契约硬化）与 PR #68（提示词定案与事实边界对齐）；NAS 侧黄金集复核已完成，PR #70（提示词 v3，草稿）实测三轮准确率 73%~74%，未达 95% 准入线，事实候选留存仍不稳；`CORTEX_BATCH_JUDGE` 继续保持 off，待准召达标后再受控启用
 - [ ] **后续: 全量生产平滑割接** —— 现役存量数据提纯与全场景持续演化(原路线图中的 Phase 6 编号已被别名提纯占用,此项改为不编号待排期)
