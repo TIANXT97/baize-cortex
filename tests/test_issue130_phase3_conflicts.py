@@ -309,6 +309,7 @@ def test_natural_language_state_conflicts_are_deferred_in_consolidation():
     pairs = [
         ("FileBox 使用 DeepSeek-V4.1-Flash。", "FileBox 使用 Qwen3.8-27B。"),
         ("FileBox 服务器运行在 192.0.2.1。", "FileBox 服务器运行在 192.0.2.2。"),
+        ("FileBox 附件上传大小限制 20 MB。", "FileBox 附件上传大小限制 50 MB。"),
         ("FileBox 的附件上传大小限制 20 MB。", "FileBox 的附件上传大小限制 50 MB。"),
     ]
     for old_text, new_text in pairs:

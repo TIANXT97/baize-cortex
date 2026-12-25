@@ -238,7 +238,7 @@ def test_r2_postpositive_reference_tool_and_storage_roles_fail_closed():
         "FileBox 在历史回顾里被提及。",
         "FileBox 的历史文档中提到该卡。",
         "FileBox 临时目录用于暂存。",
-        "FileBox 相关附件已清理。",
+        "FileBox 相关附件存放于 FileBox。",
         "FileBox 附件存放于 FileBox。",
         "FileBox 是归档工具。",
     )
@@ -440,6 +440,104 @@ def test_explicit_facts_are_still_accepted_before_candidates_and_keep_order():
         assert report["archived_logs"] == 1
         with gzip.open(report["archive_file"], "rt", encoding="utf-8") as archive:
             assert [json.loads(line)["id"] for line in archive] == [explicit]
+
+
+def test_r3_field_boundaries_newlines_and_full_half_width_pairs():
+    labels = ("附件路径", "备份路径", "参考文档", "引用")
+    separators = ("：", ":", "：\n", ": \n", "\r\n", "：\r\n")
+    values = ("FileBox/hosts", "FileBox 的旧版指南", "FileBox 的缩略图生成已完成", "FileBox：缩略图生成已完成")
+    for label in labels:
+        for separator in separators:
+            for value in values:
+                text = f"RiverLab 已完成验收。{label}{separator}{value}。"
+                assert subject_name_evidence(text, NAMES) == [], repr(text)
+    for path_text in (
+        "FileBox/hosts。", "FileBox/hosts 已更新。", "FileBox／hosts。", "FileBox\\hosts。", "FileBox.txt 已生成。",
+    ):
+        assert subject_name_evidence(path_text, NAMES) == [], path_text
+    positives = (
+        "FileBox：缩略图生成已完成。",
+        "FileBox: 缩略图生成已完成。",
+        "FileBox：\n缩略图生成已完成。",
+        "FileBox:\r\n缩略图生成已完成。",
+        "资料存储：缩略图生成已完成。",
+        "资料存储: 缩略图生成已完成。",
+        "FileBox 附件上传大小限制 20 MB。",
+        "FileBox 的附件上传大小限制 20 MB。",
+        "FileBox 的缩略图生成已完成。附件存放于 FileBox。",
+    )
+    for text in positives:
+        assert subject_name_evidence(text, NAMES), repr(text)
+
+
+def test_r3_field_values_and_nested_titles_fail_closed_in_log_and_apply():
+    blocked = (
+        "RiverLab 已完成验收。附件路径：FileBox/hosts。",
+        "RiverLab 已完成验收。附件路径: FileBox/hosts。",
+        "RiverLab 已完成验收。备份路径：\nFileBox/hosts。",
+        "RiverLab 已完成验收。参考文档：FileBox 的旧版指南。",
+        "RiverLab 已完成验收。引用：FileBox 的缩略图生成已完成。",
+        "RiverLab 已完成验收。引用：FileBox：缩略图生成已完成。",
+        "RiverLab 已完成验收。附件路径 FileBox/hosts。",
+        "RiverLab 已完成验收。FileBox/hosts 已更新。",
+    )
+    for mode in ("log", "apply"):
+        for text in blocked:
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["model_attempted"] is True and item["model_answer"] == LIBRARY
+                _assert_no_write(conn, living, report, log_id, NO_EVIDENCE)
+                assert report["archived_logs"] == 0 and not os.path.exists(worker.archive_dir)
+
+
+def test_r3_titles_and_with_or_without_de_attributes_are_positive():
+    positives = (
+        "FileBox：缩略图生成已完成。",
+        "FileBox: 缩略图生成已完成。",
+        "FileBox：\n缩略图生成已完成。",
+        "资料存储：缩略图生成已完成。",
+        "FileBox 附件上传大小限制 20 MB。",
+        "FileBox 的附件上传大小限制 20 MB。",
+    )
+    for mode, expected in (("log", "would_route"), ("apply", "written")):
+        for text in positives:
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["decision"] == expected and item["via"] == "model" and item["target"] == LIBRARY
+                if mode == "apply":
+                    assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [log_id]
+                else:
+                    assert fixture._facts(living, LIBRARY) == []
+
+
+def test_r3_with_or_without_de_attribute_conflicts_share_the_same_guard():
+    pairs = (
+        ("FileBox 附件上传大小限制 20 MB。", "FileBox 的附件上传大小限制 50 MB。"),
+        ("FileBox 的附件上传大小限制 20 MB。", "FileBox 附件上传大小限制 50 MB。"),
+    )
+    for old_text, new_text in pairs:
+        llm = fixture._LLM(LIBRARY)
+        with fixture._env(llm, "apply") as (conn, scratchpad, living, worker):
+            old = fixture._add(conn, scratchpad, old_text, age=2)
+            first = worker.run_consolidation()
+            assert first["archived_logs"] == 1
+            assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [old]
+            new = fixture._add(conn, scratchpad, new_text, age=1)
+            report = worker.run_consolidation()
+            item = fixture._item(report, new)
+            assert item["decision"] == "pending" and item["reason"] == "attribute_conflict"
+            assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [old]
+            conn.execute("UPDATE scratchpad_log SET supersedes_id = ? WHERE id = ?", (old, new))
+            conn.commit()
+            report = worker.run_consolidation()
+            assert fixture._item(report, new)["decision"] == "written"
+            assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [new]
 
 
 if __name__ == "__main__":

@@ -176,10 +176,11 @@ def rank_entities(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tupl
     return ranked
 
 
-_SUBJECT_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?\n:：]+")
-_SUBJECT_CONTEXT_MODIFIER_RE = re.compile(
-    r"^\s*(?:(?:被|在|由|从|对于?|关于|是|属于|当)?\s*)?"
-    r"(?:(?:相关|临时|暂存|历史|旧|原|该|此|本|全部|所有|部分|同|额外)\s*)?"
+_SUBJECT_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?]+")
+_SUBJECT_NEWLINE_RE = re.compile(r"[\r\n]+")
+_SUBJECT_PATH_PUNCT = frozenset("/\\.=&#%+_~@-／")
+_SUBJECT_ROLE_LABEL_RE = re.compile(
+    r"^\s*(?:是|属于|当|被|由)\s*(?:(?:相关|临时|暂存|历史|旧|原|该|此|本)?\s*)?"
     r"(?:附件|备份|依赖|工具|目录|路径|清单|归档|历史|回顾|引用|转引|参考|对比|上下文|背景|备注|"
     r"方案|记录|文档|资料|报告|日志|表格|临时|暂存|审计)"
 )
@@ -226,21 +227,21 @@ def _subject_evidence_of_clause(clause: str, names_by_entity: Dict[str, List[str
     if not hits:
         return []
     name = hits[0][1]
-    rest = folded[len(name):].lstrip()
-    if not rest:
+    raw_after = folded[len(name):]
+    if raw_after and raw_after[0] in _SUBJECT_PATH_PUNCT:
         return []
-    if _SUBJECT_RESTRICTED_ROLE_RE.match(rest):
+    rest = raw_after.lstrip()
+    body = rest.lstrip(":：").lstrip()
+    if not body or body[0] in _SUBJECT_PATH_PUNCT:
         return []
-    if not rest.startswith("的") and _SUBJECT_CONTEXT_MODIFIER_RE.match(rest):
+    if _SUBJECT_RESTRICTED_ROLE_RE.match(body) or _SUBJECT_ROLE_LABEL_RE.match(body):
         return []
-    if (_SUBJECT_ROLE_PREDICATE_RE.search(rest)
-            or _SUBJECT_REFERENCE_SCOPE_RE.search(rest)
-            or _SUBJECT_COMPARISON_ROLE_RE.search(rest)):
+    if (_SUBJECT_ROLE_PREDICATE_RE.search(body)
+            or _SUBJECT_REFERENCE_SCOPE_RE.search(body)
+            or _SUBJECT_COMPARISON_ROLE_RE.search(body)):
         return []
     accepted = list(hits)
-    if rest.startswith("的"):
-        return accepted
-    tail = rest
+    tail = body
     while True:
         coordinator = _SUBJECT_COORDINATOR_RE.match(tail)
         if not coordinator:
@@ -257,7 +258,8 @@ def _subject_evidence_of_clause(clause: str, names_by_entity: Dict[str, List[str
 def subject_name_evidence(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, int]]:
     """独立于模型选卡的主体名称证据:只认分句开头作为主体、且未落入限定/工具/存储/引用角色的卡名。"""
     accepted: List[Tuple[str, str]] = []
-    for clause in _SUBJECT_CLAUSE_SPLIT_RE.split(text or ""):
+    normalized = _SUBJECT_NEWLINE_RE.sub(" ", text or "")
+    for clause in _SUBJECT_CLAUSE_SPLIT_RE.split(normalized):
         accepted.extend(_subject_evidence_of_clause(clause, names_by_entity))
     if not accepted:
         return []
