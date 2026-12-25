@@ -102,7 +102,9 @@
 | `pick_winner` 选出明确领先者 | 只能确认该卡，不能改选第二名 |
 | 有候选但无明确领先者 | 只能从命中的候选中选一张 |
 | 无名称候选 | 不写卡；即使模型返回有效实体也以 `model_no_subject_evidence` 暂缓 |
-| 有命名候选但原始目标不在候选，或独立主体证据不含目标 | 以 `model_candidate_mismatch` 暂缓，不写卡；首次失败退避 6 小时 |
+| 有命名候选但原始目标不在候选 | 以 `model_candidate_mismatch` 暂缓，不写卡；首次失败退避 6 小时 |
+| 原始候选通过，但独立主体证据为空 | 以 `model_no_subject_evidence` 暂缓，不写卡；实际调用后记公平进度、零冷却，不进入失败退避 |
+| 独立主体证据非空但不含目标 | 以 `model_candidate_mismatch` 暂缓，不写卡；首次失败退避 6 小时 |
 
 - **时效与失败**：按 UTC 计算自 `created_at` 起已过的整天数。超过 14 个整天（满 15 天起）或时间缺失、类型错误、无法解析时，不调模型。目录为空、模型不可用、调用预算耗尽、超时、调用失败、返回空值或无效实体、选择与候选不符（`model_candidate_mismatch`）、无独立主体证据（`model_no_subject_evidence`）均暂缓，不按名称补写。
 - **整理报告**：`routing.items` 中，无法确认记为 `pending`，保留原因与 `model_answer` 供排查。默认 `CORTEX_FACT_ROUTING=log`，模型确认后也只记建议（`would_route`）。两者都保留来源记录，本次整理不写卡、不归档该行。只有显式设置为 `apply` 才允许模型结果进入写卡流程；当前仍未开放无锚点自动写入。合法锚点直达不受此开关限制。
