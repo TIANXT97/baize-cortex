@@ -129,12 +129,13 @@ SQLite 通过 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS scratchpad_routing` �
 本阶段由纯函数模块 `baize/core/fact_conflicts.py` 与整理器内的 `_FactConflictGuard` 实现，不新增表、列或接口，不调用模型判断冲突。
 
 - **属性 / 取值解析**：`extract_claims` 对文本做 NFKC 与大小写归一，去除开头锚点与 URL，按分句解析键值对（冒号或等号）、中文表述标记（如「改为 / 设为 / 使用 / 限制」等）与英文系动词句式；`attributes_match` 把相等、或较短一方至少 2 个字符且被较长一方包含的属性视为同一属性；值相同不算冲突，值不同才算。疑问句、空值与「未知 / 无」等占位值被忽略。事实对象自带 `attribute` / `attr` 与 `value` 字段时优先读取。这是确定性规则抽取，不是语义判定真假。
-- **冲突守卫**：`_FactConflictGuard` 从快照中的现役卡 `metadata.facts` 建立事实表，显式笔记与 candidate 共用同一实例；每接受一条事实就更新本轮事实表，因此同批后到的事实也会看到本批先接受的事实。显式笔记按既有队列顺序、candidate 按 `(created_at, id)` 处理，同批无取代证据的冲突保留较早记录、暂缓较晚记录；不同属性可以并存。
+- **冲突守卫**：`_FactConflictGuard` 从快照中的现役卡 `metadata.facts` 建立事实表，显式笔记与 candidate 共用同一实例；每接受一条事实就更新本轮事实表，因此同批后到的事实也会看到本批先接受的事实。显式笔记整批先于 candidate 处理，批内显式笔记按既有调度队列顺序（未尝试按创建时间、有进度按上次尝试时间），candidate 按 `(created_at, id)` 处理。本轮无取代证据的冲突保留先被接受的记录、后处理的冲突项暂缓；判断按调度顺序，不能保证按创建时间先后，落盘时按 `(created_at, id)` 排序也不等于采信顺序。不同属性可以并存。
 - **明确取代证据**：新事实与现有事实同属性且取值不同时，仅当新记录带整数（非布尔）`supersedes_id`、且所有冲突旧事实的 id 都等于该 `supersedes_id` 时才通过；仅时间更晚不通过。通过后事实对象保存 `supersedes_id`，`_merge_facts` 与 `guard.accept` 从当前卡 `metadata.facts` 移除被取代旧事实；旧事实仍留在 `living_state_history` 快照和原冷归档中可追溯。重复整理同一来源不会重复追加。
 - **旧草稿记录**：符合来源条件的显式笔记中，`expired_at` 非空、或被同批记录的 `supersedes_id` 指向的来源以 `superseded` 跳过，留在热表由后续清理策略处理，本次不归档也不物理删除；旧记录不进入本次折叠与归档，新记录按正常归卡与冲突规则处理。`scratchpad.py` 导出待处理行与写事务复查都包含 `supersedes_id` 列，来源行被并发改动时整组跳过。
 - **保守解析**：新事实解析不出属性、但 `is_mutable_state` 判断为可变状态（可解析出取值，或命中模型 / 端口 / 配置 / 参数 / 阈值 / 上限 / 大小 / 版本 / 开关 / 地址 / 路径 / 设置 / 状态 / 限制等可变状态词），且目标卡已有可变状态事实时，以 `attribute_unparsed` 暂缓；冲突检查通过后，若目标卡已有无法解析的可变状态事实，即使新事实能解析出属性也以 `attribute_unparsed` 暂缓。`route["via"] == "anchor"` 时关闭这条保守解析（`conservative_unparsed=False`），合法锚点直达与旧不可变事实保持原行为；若锚点文本解析出同属性冲突，仍执行冲突检查。
-- **可变状态时间**：candidate 路径在调 System 2 核实前检查 `is_mutable_state(raw_text)`：`created_at` 缺失、类型错误或无法按 `YYYY-MM-DD HH:MM:SS` 解析时以 `invalid_created_at` 暂缓；按 UTC 自 `created_at` 起已过超过 14 个整天（满 15 天起）时以 `stale` 暂缓，第 14 天仍放行。两类都不调模型、不写卡、不清退。非可变 candidate 与合法锚点直达不受这条新增检查；显式笔记原有的无效时间 / 超龄检查保持不变。
+- **可变状态时间**：candidate 路径在调 System 2 核实前、也在解析开头锚点前检查 `is_mutable_state(raw_text)`：`created_at` 缺失、类型错误或无法按 `YYYY-MM-DD HH:MM:SS` 解析时以 `invalid_created_at` 暂缓；按 UTC 自 `created_at` 起已超过 14 个整天（满 15 天起）时以 `stale` 暂缓，第 14 天仍放行。两类都不调模型、不写卡、不清退。带锚点的 candidate 也不豁免这道时间门；不受这条新增检查的是非可变 candidate 与显式笔记的合法开头锚点直达。显式笔记原有的无效时间 / 超龄检查保持不变。
 - **报告与留存**：整理阶段二只在内存中判定；被暂缓的来源不改写、不归档、不清退，也不写入卡片 `metadata`。`routing.items[]` 中为 `pending`，`reason` 取 `attribute_conflict` / `attribute_unparsed` / `invalid_created_at` / `stale`，计数见 `routing.summary.pending_reasons`；显式笔记在 `skipped_explicit` 记 `kind="deferred"` 与中文原因，candidate 在 `candidates.skipped` 记原因。对暂缓项，`log` 模式与 `dry_run` 同样只报告、不写卡不归档；冲突 / 无法解析项保留本次已选出的 `target` / `via` 供排查。
+- **已知限制**：已实际调用选卡模型后因冲突或无法解析被暂缓的显式笔记，当前不更新 `scratchpad_routing` 调度进度，后续整理仍可能重新排队并重复调用、占用选卡预算，待后续修复。
 - **边界**：冲突暂缓不判定「旧事实错误、新事实正确」，只阻止缺少明确取代证据的自动覆盖；不改写 `current_decision`、墓碑或 `decided_as` 边，不做历史回填。能力已合并，但生产默认仍是 `CORTEX_FACT_ROUTING=log` 与 `CORTEX_BATCH_JUDGE` 关闭；本次不额外开放无锚点自动写卡、不开启批量判研，也不改任何生产开关。
 
 ### 2.5 Phase A 增量列（三表共有）
