@@ -100,6 +100,10 @@ def _neutral(n):
     return f"第 {n} 条没有任何卡名的事实,正文足够长。"
 
 
+def _named(n):
+    return f"ZetaPanel 的第 {n} 条事实,正文足够长且没有别的卡名。"
+
+
 def _hot(conn):
     return [r[0] for r in conn.execute("SELECT id FROM scratchpad_log ORDER BY id")]
 
@@ -133,11 +137,12 @@ def test_model_picks_a_card_and_apply_writes_it_with_routed_by_model():
         llm = _picks(BETA)
         conn, sp, living, consolidator = _env(d, llm_client=llm)
         try:
-            lid = _add(sp, _neutral(1))
+            lid = _add(sp, _named(1))
             report = _run(consolidator, "apply")
             item = _item(report, lid)
             assert item["via"] == "model" and item["target"] == BETA and item["decision"] == "written", item
-            assert item["name_result"] == "no_match" and item["model_answer"] == BETA
+            assert item["name_result"] == "candidate" and item["model_answer"] == BETA
+            assert item["scores"][0] == [BETA, 9]
             stored = _facts(living, BETA)
             assert [f["id"] for f in stored] == [lid] and stored[0]["routed_by"] == "model"
             assert report["archived_logs"] == 1 and report["updated_states"] == [BETA] and _hot(conn) == []
@@ -171,7 +176,7 @@ def test_log_mode_and_garbage_gate_values_only_record_would_route():
         with tempfile.TemporaryDirectory() as d:
             conn, sp, living, consolidator = _env(d, llm_client=_picks(BETA))
             try:
-                lid = _add(sp, _neutral(1))
+                lid = _add(sp, _named(1))
                 report = _run(consolidator, value)
                 item = _item(report, lid)
                 assert report["routing"]["mode"] == "log", value
@@ -315,7 +320,7 @@ def test_per_run_cap_of_ten_calls_counts_failures_and_leaves_the_rest_hot():
             llm = make_llm()
             conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
-                ids = [_add(sp, _neutral(n)) for n in range(12)]
+                ids = [_add(sp, _named(n)) for n in range(12)]
                 report = _run(consolidator, "apply")
                 assert len(llm.calls) == 10 == report["routing"]["summary"]["model_calls"], label
                 reasons = report["routing"]["summary"]["pending_reasons"]
@@ -342,7 +347,7 @@ def test_stale_facts_do_not_call_the_model_but_fourteen_day_old_facts_do():
         llm = _picks(BETA)
         conn, sp, living, consolidator = _env(d, llm_client=llm)
         try:
-            old, edge = _add(sp, _neutral(1)), _add(sp, _neutral(2))
+            old, edge = _add(sp, _named(1)), _add(sp, _named(2))
             conn.execute("UPDATE scratchpad_log SET created_at = ? WHERE id = ?", (_ago(days=15, hours=1), old))
             conn.execute("UPDATE scratchpad_log SET created_at = ? WHERE id = ?", (_ago(days=14, hours=1), edge))
             conn.commit()
@@ -360,7 +365,7 @@ def test_dry_run_calls_the_model_but_writes_nothing():
             llm = _picks(BETA)
             conn, sp, living, consolidator = _env(d, llm_client=llm)
             try:
-                lid = _add(sp, _neutral(1))
+                lid = _add(sp, _named(1))
                 before = _state(conn)
                 report = _run(consolidator, mode, dry_run=True)
                 assert report["status"] == "dry_run" and len(llm.calls) == 1
@@ -454,7 +459,7 @@ def test_model_routed_facts_do_not_leak_into_group_recall_and_visibility_is_kept
         conn, sp, living, consolidator = _env(d, llm_client=_picks(BETA))
         try:
             living.set_visibility(BETA, "group_ok")
-            lid = _add(sp, f"没有任何卡名的内部细节 {marker}")
+            lid = _add(sp, f"ZetaPanel 的内部细节 {marker}")
             assert _item(_run(consolidator, "apply"), lid)["decision"] == "written"
             assert living.get_state(BETA)["metadata"]["visibility"] == "group_ok"
             router = CognitiveRecallRouter(conn)
@@ -491,7 +496,7 @@ def _build_db_file(path):
         living = LivingStateManager(conn)
         living.update_decision(ALPHA, "阿尔法枢纽服务", "阿尔法现行定案", metadata={"aliases": ["AlphaHub"]})
         living.update_decision(BETA, "贝塔路由网关", "贝塔现行定案", metadata={"aliases": ["ZetaPanel"]})
-        _add(ScratchpadManager(conn), _neutral(1))
+        _add(ScratchpadManager(conn), _named(1))
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
     finally:
         conn.close()

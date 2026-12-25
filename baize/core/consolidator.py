@@ -24,6 +24,7 @@ from baize.core.fact_conflicts import claims_conflict, claims_from_fact, is_muta
 from baize.core.fact_router import (
     RESERVED_ENTITIES, ROUTING_APPLY, anchor_key, anchor_map_of, fact_routing_mode, is_exploratory,
     leading_anchor_name, parse_anchor, parse_route_answer, pick_winner, rank_entities, resolve_anchor,
+    subject_name_evidence,
 )
 from baize.core.living_state import LivingStateManager
 from baize.core.memory_migrator import current_mode, summarize_day
@@ -236,6 +237,8 @@ class _RouteRetry(NamedTuple):
             delay = timedelta(0)
         elif outcome == "would_route":
             delay = timedelta(hours=48)
+        elif outcome == "model_no_subject_evidence":
+            delay = timedelta(0)
         else:
             delay = timedelta(hours=6)
             if previous and previous.last_outcome in ("model_failed", "model_unknown", "model_candidate_mismatch"):
@@ -424,6 +427,10 @@ def _routing_names(state: Dict[str, Any]) -> List[str]:
 _ANCHOR_UNROUTED_REASONS = {
     "anchor_unknown": "开头锚点对不上任何卡,不按名字或模型猜,留在热表待建卡或改写",
     "anchor_ambiguous": "开头锚点归一后对上多张卡,不猜,留在热表待分拣",
+    "model_no_subject_evidence": (
+        "没有开头锚点,名称候选为空或只在附件/上下文提及,缺少独立主体证据,"
+        "模型选择不单独作为写卡依据,留在热表待分拣"
+    ),
 }
 
 def _unrouted_reason(route: Dict[str, Any], fallback: str) -> str:
@@ -859,11 +866,18 @@ class DreamConsolidator:
         if budget.exhausted:
             return {**result, "reason": "model_cap"}
         target, answer, failure = self._ask_model_for_card(text, snap, budget, explicit=require_system2)
-        if require_system2 and target:
-            candidates = {winner} if winner else {item[0] for item in ranked}
-            if candidates and target not in candidates:
-                return {**result, "reason": "model_candidate_mismatch", "model_answer": answer}
         if target:
+            if require_system2:
+                candidates = {winner} if winner else {item[0] for item in ranked}
+                if not candidates:
+                    return {**result, "reason": "model_no_subject_evidence", "model_answer": answer}
+                if target not in candidates:
+                    return {**result, "reason": "model_candidate_mismatch", "model_answer": answer}
+                evidence = {entity for entity, _ in subject_name_evidence(text, snap.names_by_entity)}
+                if not evidence:
+                    return {**result, "reason": "model_no_subject_evidence", "model_answer": answer}
+                if target not in evidence:
+                    return {**result, "reason": "model_candidate_mismatch", "model_answer": answer}
             return {
                 **self._routed(target, "model", ranked, note), "name_result": name_result, "model_answer": answer,
             }

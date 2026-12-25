@@ -176,6 +176,184 @@ def rank_entities(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tupl
     return ranked
 
 
+_SUBJECT_CLAUSE_SPLIT_CHARS = frozenset("，,。；;！!？?")
+_SUBJECT_NEWLINE_RE = re.compile(r"[\r\n]+")
+_SUBJECT_QUOTE_PAIRS = {"“": "”", "「": "」", "『": "』", "‘": "’", '"': '"', "《": "》"}
+_SUBJECT_PATH_PUNCT = frozenset("/\\.=&#%+_~@-／")
+_SUBJECT_DATE_RE = r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+_SUBJECT_TIME_RE = r"(?:[ Tt]\d{1,2}:\d{2}(?::\d{2})?)?"
+_SUBJECT_METADATA_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"[【\[（(《]\s*" + _SUBJECT_DATE_RE + _SUBJECT_TIME_RE + r"\s*[】\]）)》]"
+    r"|" + _SUBJECT_DATE_RE + _SUBJECT_TIME_RE + r"(?![a-z0-9])"
+    r")\s*[-—:：]?\s*"
+)
+_SUBJECT_DETACHED_QUALIFIER_RE = re.compile(
+    r"^\s*(?:相关|有关|涉及|附属|附带|额外|其他|其余|全部|所有|各类|各种)\s*"
+    r"(?:附件|备份|依赖|工具|目录|路径|清单|归档|文档|资料|记录|历史|回顾|引用|参考|方案)"
+)
+_SUBJECT_ROLE_LABEL_RE = re.compile(
+    r"^\s*(?:是|属于|当|被|由)\s*(?:(?:相关|临时|暂存|历史|旧|原|该|此|本)?\s*)?"
+    r"(?:附件|备份|依赖|工具|目录|路径|清单|归档|历史|回顾|引用|转引|参考|对比|上下文|背景|备注|"
+    r"方案|记录|文档|资料|报告|日志|表格|临时|暂存|审计)"
+)
+_SUBJECT_RESTRICTED_ROLE_RE = re.compile(
+    r"^\s*(?:仅|只|只是|仅仅|专门|单独|仅供|仅作|仅限|专用|用作|用于|用来|作为|当作|充当|拿来|供)"
+)
+_SUBJECT_ROLE_PREDICATE_RE = re.compile(
+    r"(?:提到|提及|引用|转引|引述|转述|参见|参考|回顾|收录|记载|摘录|"
+    r"用于|用来|用作|作为|当作|充当|仅供|供[^，,。；;！!？?\n]{0,3}(?:使用|存放|归档|调用)|"
+    r"存放于|存放在|存放|保存于|保存在|存于|放于|放在|位于|置于)"
+)
+_SUBJECT_REFERENCE_SCOPE_RE = re.compile(
+    r"(?:历史|旧|过去|往期|原|方案|记录|回顾|引用|参考|上下文|背景|备注|文档|资料|附件|清单|工具|备份)"
+    r"[^，,。；;！!？?\n]{0,6}(?:中|里|内)"
+)
+_SUBJECT_COMPARISON_ROLE_RE = re.compile(
+    r"(?:与|和|同|跟)[^，,。；;！!？?\n]{0,20}(?:对比|相比|比较)|"
+    r"(?:对比|相比|比较)[^，,。；;！!？?\n]{0,4}(?:中|里|表)"
+)
+_SUBJECT_COORDINATOR_RE = re.compile(r"^\s*(?:与|和|及|、)\s*")
+
+
+def _split_subject_segments(text: str) -> List[str]:
+    segments: List[str] = []
+    buf: List[str] = []
+    stack: List[Tuple[str, str, int]] = []
+    for ch in text:
+        if stack:
+            if ch == stack[-1][1]:
+                stack.pop()
+                buf.append(ch)
+            elif ch in _SUBJECT_QUOTE_PAIRS:
+                stack.append((ch, _SUBJECT_QUOTE_PAIRS[ch], len(buf)))
+                buf.append(ch)
+            else:
+                buf.append(ch)
+            continue
+        if ch in _SUBJECT_QUOTE_PAIRS:
+            stack.append((ch, _SUBJECT_QUOTE_PAIRS[ch], len(buf)))
+            buf.append(ch)
+            continue
+        if ch in _SUBJECT_CLAUSE_SPLIT_CHARS:
+            if buf:
+                segments.append("".join(buf))
+                buf = []
+            continue
+        buf.append(ch)
+    if stack:
+        return []
+    if buf:
+        segments.append("".join(buf))
+    return segments
+
+
+def _leading_name_hits(folded: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, str]]:
+    hits: List[Tuple[int, str, str]] = []
+    for entity_id, names in names_by_entity.items():
+        for name in {_fold(n).strip() for n in names if isinstance(n, str)}:
+            if len(name) < NAME_MIN_CHARS:
+                continue
+            if name.isascii():
+                matched = _ascii_name_re(name).match(folded) is not None
+            else:
+                matched = folded.startswith(name)
+            if matched:
+                hits.append((len(name), entity_id, name))
+    if not hits:
+        return []
+    longest = max(item[0] for item in hits)
+    return [(entity_id, name) for length, entity_id, name in hits if length == longest]
+
+
+def _subject_candidate(
+    folded: str, names_by_entity: Dict[str, List[str]],
+) -> Optional[Tuple[List[Tuple[str, str]], str]]:
+    if folded and folded[0] in _SUBJECT_QUOTE_PAIRS:
+        closer = _SUBJECT_QUOTE_PAIRS[folded[0]]
+        inner = folded[1:]
+        hits = _leading_name_hits(inner, names_by_entity)
+        if not hits:
+            return None
+        name = hits[0][1]
+        after_name = inner[len(name):]
+        if after_name.startswith(closer):
+            rest = after_name[len(closer):].lstrip()
+            body = rest.lstrip(":：").lstrip()
+            if not body or body[0] in _SUBJECT_PATH_PUNCT:
+                return None
+            return hits, body
+        stripped = after_name.lstrip()
+        if stripped.startswith(":") and inner.endswith(closer):
+            content = stripped[1:].rstrip()
+            if not content.endswith(closer):
+                return None
+            body = content[:-len(closer)].strip()
+            if not body or body[0] in _SUBJECT_PATH_PUNCT:
+                return None
+            return hits, body
+        return None
+    hits = _leading_name_hits(folded, names_by_entity)
+    if not hits:
+        return None
+    name = hits[0][1]
+    raw_after = folded[len(name):]
+    if raw_after and raw_after[0] in _SUBJECT_PATH_PUNCT:
+        return None
+    rest = raw_after.lstrip()
+    body = rest.lstrip(":：").lstrip()
+    if not body or body[0] in _SUBJECT_PATH_PUNCT:
+        return None
+    return hits, body
+
+
+def _subject_evidence_of_clause(clause: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, str]]:
+    folded = _fold(clause).lstrip()
+    folded = _SUBJECT_METADATA_PREFIX_RE.sub("", folded, count=1).lstrip()
+    candidate = _subject_candidate(folded, names_by_entity)
+    if candidate is None:
+        return []
+    hits, body = candidate
+    if (_SUBJECT_RESTRICTED_ROLE_RE.match(body) or _SUBJECT_ROLE_LABEL_RE.match(body)
+            or _SUBJECT_DETACHED_QUALIFIER_RE.match(body)):
+        return []
+    if (_SUBJECT_ROLE_PREDICATE_RE.search(body)
+            or _SUBJECT_REFERENCE_SCOPE_RE.search(body)
+            or _SUBJECT_COMPARISON_ROLE_RE.search(body)):
+        return []
+    accepted = list(hits)
+    tail = body
+    while True:
+        coordinator = _SUBJECT_COORDINATOR_RE.match(tail)
+        if not coordinator:
+            break
+        tail = tail[coordinator.end():]
+        more = _leading_name_hits(tail, names_by_entity)
+        if not more:
+            break
+        accepted.extend(more)
+        tail = tail[len(more[0][1]):].lstrip()
+    return accepted
+
+
+def subject_name_evidence(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, int]]:
+    """独立于模型选卡的主体名称证据:只认分句开头作为主体、且未落入限定/工具/存储/引用角色的卡名。"""
+    accepted: List[Tuple[str, str]] = []
+    normalized = _SUBJECT_NEWLINE_RE.sub(" ", text or "")
+    for clause in _split_subject_segments(normalized):
+        accepted.extend(_subject_evidence_of_clause(clause, names_by_entity))
+    if not accepted:
+        return []
+    counts: Dict[Tuple[str, str], int] = {}
+    for entity_id, name in accepted:
+        key = (entity_id, name)
+        counts[key] = counts.get(key, 0) + 1
+    scores: Dict[str, int] = {}
+    for (entity_id, name), count in counts.items():
+        scores[entity_id] = scores.get(entity_id, 0) + len(name) * min(count, NAME_REPEAT_CAP)
+    return sorted(scores.items(), key=lambda item: (-item[1], item[0]))
+
+
 def pick_winner(ranked: List[Tuple[str, int]]) -> Optional[str]:
     if not ranked:
         return None
