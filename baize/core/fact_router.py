@@ -176,6 +176,23 @@ def rank_entities(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tupl
     return ranked
 
 
+_CONTEXT_MARKER_RE = re.compile(
+    r"(?:"
+    r"(?:附件|备份|依赖|工具|对比|参考|目录|路径|清单|归档|上下文|背景|备注|参见|详见)"
+    r"|与[^,，。;；!！?？\n]{0,24}?(?:对比|相比|比较)"
+    r")[^,，。;；!！?？\n]*"
+)
+
+
+def _without_context_mentions(text: str) -> str:
+    return _CONTEXT_MARKER_RE.sub(lambda match: " " * len(match.group(0)), text or "")
+
+
+def subject_name_evidence(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, int]]:
+    """独立于模型选卡的主体名称证据:只计非附件/备份/依赖/工具/对比语境中的卡名命中。"""
+    return rank_entities(_without_context_mentions(text), names_by_entity)
+
+
 def pick_winner(ranked: List[Tuple[str, int]]) -> Optional[str]:
     if not ranked:
         return None

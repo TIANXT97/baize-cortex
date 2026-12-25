@@ -167,7 +167,7 @@ def test_only_incidental_mentions_remain_pending_when_subject_has_no_card():
                 assert text in user
 
 
-def test_no_name_candidate_still_allows_a_clear_subject_but_not_an_unknown_subject():
+def test_no_name_candidate_never_writes_from_model_choice_alone():
     for age in (0, 14):
         for target in (DEVICE, ""):
             llm = _LLM(target)
@@ -177,8 +177,8 @@ def test_no_name_candidate_still_allows_a_clear_subject_but_not_an_unknown_subje
                 item = _item(report, log_id)
                 assert item["scores"] == [] and item["name_result"] == "no_match"
                 if target:
-                    assert item["decision"] == "written" and item["target"] == DEVICE and item["via"] == "model"
-                    assert [fact["id"] for fact in _facts(living, DEVICE)] == [log_id]
+                    _assert_pending(conn, living, report, log_id, "model_no_subject_evidence")
+                    assert item["model_answer"] == DEVICE and len(llm.calls) == 1
                 else:
                     _assert_pending(conn, living, report, log_id, "model_unknown")
 
