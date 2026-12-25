@@ -176,9 +176,22 @@ def rank_entities(text: str, names_by_entity: Dict[str, List[str]]) -> List[Tupl
     return ranked
 
 
-_SUBJECT_CLAUSE_SPLIT_RE = re.compile(r"[，,。；;！!？?]+")
+_SUBJECT_CLAUSE_SPLIT_CHARS = frozenset("，,。；;！!？?")
 _SUBJECT_NEWLINE_RE = re.compile(r"[\r\n]+")
+_SUBJECT_QUOTE_PAIRS = {"“": "”", "「": "」", "『": "』", "‘": "’", '"': '"', "《": "》"}
 _SUBJECT_PATH_PUNCT = frozenset("/\\.=&#%+_~@-／")
+_SUBJECT_METADATA_PREFIX_RE = re.compile(
+    r"^\s*(?:"
+    r"[【\[（(《]\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+    r"(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\s*[】\]）)》]"
+    r"|(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+    r"(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r")\s*[-—:：]?\s*"
+)
+_SUBJECT_DETACHED_QUALIFIER_RE = re.compile(
+    r"^\s*(?:相关|有关|涉及|附属|附带|额外|其他|其余|全部|所有|各类|各种)\s*"
+    r"(?:附件|备份|依赖|工具|目录|路径|清单|归档|文档|资料|记录|历史|回顾|引用|参考|方案)"
+)
 _SUBJECT_ROLE_LABEL_RE = re.compile(
     r"^\s*(?:是|属于|当|被|由)\s*(?:(?:相关|临时|暂存|历史|旧|原|该|此|本)?\s*)?"
     r"(?:附件|备份|依赖|工具|目录|路径|清单|归档|历史|回顾|引用|转引|参考|对比|上下文|背景|备注|"
@@ -203,6 +216,38 @@ _SUBJECT_COMPARISON_ROLE_RE = re.compile(
 _SUBJECT_COORDINATOR_RE = re.compile(r"^\s*(?:与|和|及|、)\s*")
 
 
+def _split_subject_segments(text: str) -> List[str]:
+    segments: List[str] = []
+    buf: List[str] = []
+    stack: List[Tuple[str, str, int]] = []
+    for ch in text:
+        if stack:
+            if ch == stack[-1][1]:
+                stack.pop()
+                buf.append(ch)
+            elif ch in _SUBJECT_QUOTE_PAIRS:
+                stack.append((ch, _SUBJECT_QUOTE_PAIRS[ch], len(buf)))
+                buf.append(ch)
+            else:
+                buf.append(ch)
+            continue
+        if ch in _SUBJECT_QUOTE_PAIRS:
+            stack.append((ch, _SUBJECT_QUOTE_PAIRS[ch], len(buf)))
+            buf.append(ch)
+            continue
+        if ch in _SUBJECT_CLAUSE_SPLIT_CHARS:
+            if buf:
+                segments.append("".join(buf))
+                buf = []
+            continue
+        buf.append(ch)
+    if stack:
+        return []
+    if buf:
+        segments.append("".join(buf))
+    return segments
+
+
 def _leading_name_hits(folded: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, str]]:
     hits: List[Tuple[int, str, str]] = []
     for entity_id, names in names_by_entity.items():
@@ -221,20 +266,56 @@ def _leading_name_hits(folded: str, names_by_entity: Dict[str, List[str]]) -> Li
     return [(entity_id, name) for length, entity_id, name in hits if length == longest]
 
 
-def _subject_evidence_of_clause(clause: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, str]]:
-    folded = _fold(clause).lstrip()
+def _subject_candidate(
+    folded: str, names_by_entity: Dict[str, List[str]],
+) -> Optional[Tuple[List[Tuple[str, str]], str]]:
+    if folded and folded[0] in _SUBJECT_QUOTE_PAIRS:
+        closer = _SUBJECT_QUOTE_PAIRS[folded[0]]
+        inner = folded[1:]
+        hits = _leading_name_hits(inner, names_by_entity)
+        if not hits:
+            return None
+        name = hits[0][1]
+        after_name = inner[len(name):]
+        if after_name.startswith(closer):
+            rest = after_name[len(closer):].lstrip()
+            body = rest.lstrip(":：").lstrip()
+            if not body or body[0] in _SUBJECT_PATH_PUNCT:
+                return None
+            return hits, body
+        stripped = after_name.lstrip()
+        if stripped.startswith(":") and inner.endswith(closer):
+            content = stripped[1:].rstrip()
+            if not content.endswith(closer):
+                return None
+            body = content[:-len(closer)].strip()
+            if not body or body[0] in _SUBJECT_PATH_PUNCT:
+                return None
+            return hits, body
+        return None
     hits = _leading_name_hits(folded, names_by_entity)
     if not hits:
-        return []
+        return None
     name = hits[0][1]
     raw_after = folded[len(name):]
     if raw_after and raw_after[0] in _SUBJECT_PATH_PUNCT:
-        return []
+        return None
     rest = raw_after.lstrip()
     body = rest.lstrip(":：").lstrip()
     if not body or body[0] in _SUBJECT_PATH_PUNCT:
+        return None
+    return hits, body
+
+
+def _subject_evidence_of_clause(clause: str, names_by_entity: Dict[str, List[str]]) -> List[Tuple[str, str]]:
+    folded = _fold(clause).lstrip()
+    folded = _SUBJECT_METADATA_PREFIX_RE.sub("", folded, count=1).lstrip()
+    candidate = _subject_candidate(folded, names_by_entity)
+    if candidate is None:
         return []
-    if _SUBJECT_RESTRICTED_ROLE_RE.match(body) or _SUBJECT_ROLE_LABEL_RE.match(body):
+    hits, body = candidate
+    if (_SUBJECT_RESTRICTED_ROLE_RE.match(body) or _SUBJECT_ROLE_LABEL_RE.match(body)
+            or _SUBJECT_DETACHED_QUALIFIER_RE.match(body)):
         return []
     if (_SUBJECT_ROLE_PREDICATE_RE.search(body)
             or _SUBJECT_REFERENCE_SCOPE_RE.search(body)
@@ -259,7 +340,7 @@ def subject_name_evidence(text: str, names_by_entity: Dict[str, List[str]]) -> L
     """独立于模型选卡的主体名称证据:只认分句开头作为主体、且未落入限定/工具/存储/引用角色的卡名。"""
     accepted: List[Tuple[str, str]] = []
     normalized = _SUBJECT_NEWLINE_RE.sub(" ", text or "")
-    for clause in _SUBJECT_CLAUSE_SPLIT_RE.split(normalized):
+    for clause in _split_subject_segments(normalized):
         accepted.extend(_subject_evidence_of_clause(clause, names_by_entity))
     if not accepted:
         return []

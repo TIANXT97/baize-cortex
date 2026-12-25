@@ -238,6 +238,7 @@ def test_r2_postpositive_reference_tool_and_storage_roles_fail_closed():
         "FileBox 在历史回顾里被提及。",
         "FileBox 的历史文档中提到该卡。",
         "FileBox 临时目录用于暂存。",
+        "FileBox 相关附件已清理。",
         "FileBox 相关附件存放于 FileBox。",
         "FileBox 附件存放于 FileBox。",
         "FileBox 是归档工具。",
@@ -538,6 +539,99 @@ def test_r3_with_or_without_de_attribute_conflicts_share_the_same_guard():
             report = worker.run_consolidation()
             assert fixture._item(report, new)["decision"] == "written"
             assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [new]
+
+
+def test_r4_restored_r2_counterexample_and_no_de_attribute_positive_pair():
+    negative = "FileBox 相关附件已清理。"
+    positive = "FileBox 附件上传大小限制 20 MB。"
+    assert subject_name_evidence(negative, NAMES) == []
+    assert subject_name_evidence(positive, NAMES) == [(LIBRARY, 7)]
+    for mode, expected in (("log", "would_route"), ("apply", "written")):
+        for text, should_write in (("RiverLab 已完成验收。" + negative, False), (positive, True)):
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["model_answer"] == LIBRARY
+                if should_write:
+                    assert item["decision"] == expected and item["target"] == LIBRARY
+                    if mode == "apply":
+                        assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [log_id]
+                        assert report["archived_logs"] == 1
+                else:
+                    _assert_no_write(conn, living, report, log_id, NO_EVIDENCE)
+                    assert not os.path.exists(worker.archive_dir)
+
+
+def test_r4_bounded_quotes_field_values_and_dates_pairs():
+    bad = (
+        "RiverLab 已完成验收。FileBox 相关附件已清理。",
+        "RiverLab 已完成验收。FileBox 相关附件存放于 FileBox。",
+        "RiverLab 已完成验收。引用：“上周，FileBox 已完成验收。”",
+        "RiverLab 已完成验收。引用：“第一段。FileBox 已完成验收。”",
+        "RiverLab 已完成验收。引用：“第一段。FileBox 已完成验收。",
+        "RiverLab 已完成验收。引用：“第一段。2026-12-01 FileBox 已完成验收。”",
+        "RiverLab 已完成验收。附件路径：2026-12-01 FileBox/hosts。",
+        "2026-12-01 引用：“第一段。FileBox 已完成验收。”",
+        "2026-12-01 附件路径：FileBox/hosts。",
+        "2026-12-01 FileBox/hosts。",
+        "引用：“FileBox”的缩略图生成已完成。",
+        "引用：“FileBox：缩略图生成已完成。”",
+        "附件路径：“FileBox。hosts”",
+    )
+    good = (
+        "2026-12-01 FileBox 的缩略图生成已完成。",
+        "【2026-12-01】FileBox 的缩略图生成已完成。",
+        "FileBox 附件上传大小限制 20 MB。",
+        "FileBox 的缩略图生成已完成。引用：“第一段。FileBox 已完成验收。”",
+        "引用：“第一段。历史记录。”。FileBox 的缩略图生成已完成。",
+        "“FileBox”的缩略图生成已完成。",
+        "《FileBox》的缩略图生成已完成。",
+        "FileBox 的“缩略图生成”已完成。",
+        "2026-12-01 “FileBox”的缩略图生成已完成。",
+        "[2026-12-01] FileBox：缩略图生成已完成。",
+    )
+    for text in bad:
+        assert subject_name_evidence(text, NAMES) == [], repr(text)
+    for text in good:
+        assert subject_name_evidence(text, NAMES), repr(text)
+    for mode in ("log", "apply"):
+        for text, should_write in [(t, False) for t in bad] + [(t, True) for t in good]:
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                if should_write:
+                    assert item["decision"] == ("would_route" if mode == "log" else "written"), (text, item)
+                    assert item["target"] == LIBRARY
+                    if mode == "apply":
+                        assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [log_id]
+                        assert report["archived_logs"] == 1
+                else:
+                    _assert_no_write(conn, living, report, log_id, NO_EVIDENCE)
+                    assert not os.path.exists(worker.archive_dir)
+
+
+def test_r4_metadata_prefix_variants_keep_leading_subject_only():
+    positives = (
+        "2026-12-01 FileBox 的缩略图生成已完成。",
+        "【2026-12-01】FileBox 的缩略图生成已完成。",
+        "[2026-12-01] FileBox 的缩略图生成已完成。",
+        "（2026-12-01）FileBox 的缩略图生成已完成。",
+        "2026/12/01 FileBox 的缩略图生成已完成。",
+        "2026-12-01 12:30:00 FileBox 的缩略图生成已完成。",
+    )
+    for text in positives:
+        assert subject_name_evidence(text, NAMES), repr(text)
+    assert subject_name_evidence("FileBox 2026-12-01 的缩略图生成已完成。", NAMES) == [(LIBRARY, 7)]
+    for text in (
+        "RiverLab 已完成验收。2026-12-01 FileBox/hosts。",
+        "引用：“第一段。2026-12-01 FileBox 已完成验收。”",
+        "附件路径：2026-12-01 FileBox/hosts。",
+    ):
+        assert subject_name_evidence(text, NAMES) == [], repr(text)
 
 
 if __name__ == "__main__":
