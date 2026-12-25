@@ -74,7 +74,7 @@
 - **流程**：
   0. 批量判研（Issue #44 PR4，`CORTEX_BATCH_JUDGE` 开启时）：`BatchJudgeRunner` 捞 `judge_status='pending'` 的 user 行，按会话切片 10 条/批（批不跨会话，缓解锚定效应）、每条裁 300 字符交 System 2 判相态，批次 ID/条数严格校验；approval/rejection 需 `confidence>=0.9`，高 noul 事实与弱信号计划进 candidate；单批失败重试上限 3 次后入 `failed` 终态，不阻塞折叠；切批对 `session_id IS NULL` 的行同样成立（`ORDER BY session_id` 把 NULL 排最前，Issue #56 P0-1）。整步异常隔离（Issue #56 P0-2）：`run()` 抛出的任何异常都会先 `rollback` 未提交批次、记 WARNING（logger `baize.consolidator`），报告 `batch_judge` 返回 `{"status": "failed", "error": ...}`（截断 200 字符），后续折叠照常执行——增强项无权击杀主流程；
   1. 阶段一，锁内取快照（Issue #87）：读取 `phase_hint` 非空的待处理草稿、显式笔记的归卡调度记录、全部现役卡和每张卡的指纹 `(version, updated_at, current_decision)`，存入内存快照后立刻放锁；
-  2. 阶段二，锁外分析并调模型：只读内存快照，按实体分组、判定授权批准门，调用 System 2 抽取定案、核实 candidate、确认无锚点显式笔记的主体；这一段不再碰共享的数据库连接，召回与写入不被挡住；
+  2. 阶段二，锁外分析并调模型：只读内存快照，按实体分组、判定授权批准门，调用 System 2 抽取定案、核实 candidate、确认无锚点显式笔记的主体（原始名称候选与独立主体证据）；这一段不再碰共享的数据库连接，召回与写入不被挡住；
   3. 阶段三，锁内复查并回写：开写事务（`BEGIN IMMEDIATE`）后先复查——来源草稿行必须仍在、未过期、`phase_hint` 未变，目标卡的指纹必须与快照一致；任一不满足就整组跳过，草稿行留到下次，并在报告的 `skipped_changed` 里记一笔。通过复查的部分，先把将被折叠的记录写入唯一命名的 gzip 归档并 `fsync`，再在同一事务里更新 `living_states`、写图谱节点与 `decided_as` 边、失效旧边，并只删除本次真正折叠的记录 ID；
   4. 失败整体回滚，热表数据不丢；被跳过的组不是错误，下次整理会重新分析。
 - **模型分工**：配置了 `CORTEX_LLM_URL/KEY` 时由 System 2 抽取 `decision / superseded / display_name / aliases`；未配置或调用失败时，定案抽取可降级为正则规则，无锚点显式笔记则暂缓归卡。
@@ -95,16 +95,17 @@
 
 1. **先看来源**。只有私聊（`source_scope='dm'`）可归卡。群聊和未知来源即使带锚点也不调模型、不写卡。整理时跳过已被推翻（`expired_at` 非空）的笔记；未命中合法开头锚点时，还会排除探索或疑问表述。
 2. **再看开头锚点**。`proj:` 开头的实体名或别名唯一命中有效卡时直接归卡，无需模型确认，`cortex_add` 可当场写入。锚点未知或有歧义时暂缓，不改用名称猜测或模型选卡。保留名 `proj:general_decisions` 不直达，按无锚点处理。
-3. **无锚点时确认主体**。`_route_fact(..., require_system2=True)` 只把名称匹配当作候选。System 2 判断笔记实际描述的主体，不能仅凭附件、备份路径、依赖清单或对比中顺带提及的名字归卡。
+3. **无锚点时确认主体**。`_route_fact(..., require_system2=True)` 只把名称匹配当作候选。System 2 判断笔记实际描述的主体，不能仅凭附件、备份路径、依赖清单或对比中顺带提及的名字归卡；模型返回有效实体后，还必须同时满足原始名称候选非空且包含目标、独立主体证据包含目标（见下文 Issue #141 小节）。
 
 | 名称匹配结果 | 可接受的模型选择 |
 | --- | --- |
 | `pick_winner` 选出明确领先者 | 只能确认该卡，不能改选第二名 |
 | 有候选但无明确领先者 | 只能从命中的候选中选一张 |
-| 无名称候选 | 仍可从有效卡目录（现役卡，排除保留实体）中选一张 |
+| 无名称候选 | 不写卡；即使模型返回有效实体也以 `model_no_subject_evidence` 暂缓 |
+| 有命名候选但独立主体证据不含目标 | 以 `model_no_subject_evidence` 或 `model_candidate_mismatch` 暂缓，不写卡 |
 
-- **时效与失败**：按 UTC 计算自 `created_at` 起已过的整天数。超过 14 个整天（满 15 天起）或时间缺失、类型错误、无法解析时，不调模型。目录为空、模型不可用、调用预算耗尽、超时、调用失败、返回空值或无效实体、选择与候选不符（`model_candidate_mismatch`）均暂缓，不按名称补写。
-- **整理报告**：`routing.items` 中，无法确认记为 `pending`。默认 `CORTEX_FACT_ROUTING=log`，模型确认后也只记建议（`would_route`）。两者都保留来源记录，本次整理不写卡、不归档该行。只有显式设置为 `apply` 才允许模型结果进入写卡流程；本阶段未开放无锚点自动写入。合法锚点直达不受此开关限制。
+- **时效与失败**：按 UTC 计算自 `created_at` 起已过的整天数。超过 14 个整天（满 15 天起）或时间缺失、类型错误、无法解析时，不调模型。目录为空、模型不可用、调用预算耗尽、超时、调用失败、返回空值或无效实体、选择与候选不符（`model_candidate_mismatch`）、无独立主体证据（`model_no_subject_evidence`）均暂缓，不按名称补写。
+- **整理报告**：`routing.items` 中，无法确认记为 `pending`，保留原因与 `model_answer` 供排查。默认 `CORTEX_FACT_ROUTING=log`，模型确认后也只记建议（`would_route`）。两者都保留来源记录，本次整理不写卡、不归档该行。只有显式设置为 `apply` 才允许模型结果进入写卡流程；当前仍未开放无锚点自动写入。合法锚点直达不受此开关限制。
 - **实际写入**：同卡本轮新增事实及对应的 gzip 归档来源按 `(created_at, id)` 升序排列，不按调用顺序，也不重排已有 `metadata.facts`。保留来源 id、`category` 和 `reason`，不改写 `current_decision`。写卡和清退已归档来源在同一 `BEGIN IMMEDIATE` 事务内完成，数据库回滚不撤销已落盘的归档文件。
 
 #### 无锚点显式事实的跨轮调度（Issue #133，PR #134）
@@ -118,6 +119,7 @@
 | `model_cap` / `model_deadline` | 次数用完或已到期限，未调用，不计尝试或失败。来源隔离、超龄、坏时间和模型不可用也不增加尝试次数。 |
 | `model_retry_wait` | 输入未变且尚未到 `next_retry_at`（UTC），不调用，不延长等待。到期后重新参与排队，不保证立即调用。 |
 | `model_failed` / `model_unknown` / `model_candidate_mismatch` | 调用异常、答案无法确认或与候选不符。连续出现这些结果时依次等待 6、12、24、48 小时，之后保持 48 小时上限。 |
+| `model_no_subject_evidence`（已实际送模且模型返回有效实体） | 原始名称候选为空，或独立主体证据为空 / 不含目标：保留草稿、不写卡、不归档；记录 `last_outcome`、`attempts` 加一，`last_attempt_at` 与 `next_retry_at` 同为当前时刻（零冷却、参与公平轮转），不进入模型失败退避。未实际送模与 `dry_run` 不记进度；模型缺省、失败、空答案仍分别记原结果，不改判为无主体证据。 |
 | `would_route`（正式 `log`） | 已真实调用并得到建议，建议仍不写卡；输入不变时冷却 48 小时。正式 `log` 可持久化调度状态。 |
 | `attribute_conflict` / `attribute_unparsed`（已实际送模） | 进入冲突守卫后暂缓。记录 `last_outcome` 为对应原因、`attempts` 加一，`last_attempt_at` 与 `next_retry_at` 同为当前时刻：冷却为零，下一次整理即可重新判断；不进入模型失败退避，不写卡、不归档。未实际送模与 `dry_run` 不记进度（合法锚点直达既不消耗预算也不受此调度限制）。 |
 
@@ -126,6 +128,18 @@
 调度以输入哈希关联正文、有效卡目录（实体 ID、展示名、别名）与模式；这些输入变化后旧冷却不再阻止重新判断。模型调用仍在锁外。写事务重查来源行、现役卡目录和调度快照。若目标卡在调用中变化，弃用旧答案、不写卡、不归档；仍有效且没有更新调度进度的被尝试来源记下 `card_changed` 进度以轮转重试。来源内容变化、删除、目录变化或其它 worker 已推进时，不覆盖对应状态。独立 worker 在提交前仍可能重复发起模型调用，复查不提供外部调用的恰好一次保证。
 
 SQLite 通过 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS scratchpad_routing` 增量创建一行式调度表，以来源 ID 外键关联热表，不做回填、不改已有列。来源清退后调度行随外键级联清理。回退旧版时无需删表，但旧代码忽略进度，公平轮转和冷却随之停用；重新升级可继续读取留下的行。
+
+#### 无锚点显式事实的独立主体证据（Issue #141，PR #142）
+
+针对无锚点显式事实，模型返回合法已知实体不再单独作为写卡依据；`DreamConsolidator._route_by_name_or_model` 在模型有效选卡后同时校核原始名称候选与 `baize/core/fact_router.py` 的 `subject_name_evidence` 独立主体证据。不新增表、列、接口、模型或预算阈值。
+
+- **原始候选硬约束**：模型目标必须属于原始 `rank_entities` 候选（有明确领先者时只能是该卡；有候选但无领先者时只能从命中卡中选）。原始候选为空（`name_result=no_match`）时，不论是否为日期元数据剥离出名称，一律以 `model_no_subject_evidence` 暂缓；绝不靠剥离前缀凭空造出主体。模型目标不在候选或独立证据中时记 `model_candidate_mismatch`。
+- **独立主体证据**：`subject_name_evidence` 只认在分句开头作为主体的卡名（支持明确主语并列、明确项目标题及文档中可确定的引号内项目名称），展示名与别名一致参与；排除后置限定、仅作工具/用途（如 `仅用于`、`作为`、`属于`）、存储位置、引用/历史回顾/转引/对比等非主体角色。字段标签（`附件路径：`、`备份路径：`、`参考文档：`、`引用：`）与值保留关联，冒号与换行不把字段值变成新主体；有界引文（`“”`、`「」`、`『』`、`‘’`、`"`、`《》`）内标点不切出新主体，引号未闭合保守返回空证据，引用外真实断言仍保留；名称后紧跟路径/文件类标点（`/`、`\`、`.`、全角 `／`）不当作主体谓语。仅分句开头的明确日期/时间元数据前缀可剥离（`YYYY-MM-DD`、`YYYY/MM/DD`、`YYYY.MM.DD`、中文年月日、可选时间戳 `T`/`t`/空格及括号/空白分隔），无分隔符 ASCII 粘连串（如 `2026-12-01FileBox ...`）不制造名称或证据。
+- **合成对照**（仅示例，非真实数据）：
+  - 正例：`FileBox 的缩略图生成已完成。`、`FileBox：缩略图生成已完成。`、`2026-12-01T12:30:00 FileBox 的缩略图生成已完成。`、`FileBox 附件上传大小限制 20 MB。`（有/无「的」及之后的同属性冲突守卫）、`引用：“第一段。历史记录。”。FileBox 的缩略图生成已完成。`。
+  - 反例：`RiverLab 的缩略图生成已完成。`（零候选时模型回有效实体仍 `model_no_subject_evidence`）、`FileBox 仅用于存放附件。`、`FileBox 仅在历史回顾中被引用。`、`FileBox 相关附件已清理。`、`FileBox 相关附件存放于 FileBox。`、`引用：“第一段。FileBox 已完成验收。”`、未闭合引文、`附件路径：FileBox/hosts。`、`备份路径：\nFileBox/hosts。`、`2026-12-01FileBox 版本已经停用。`、`FileBox/hosts` 均留草稿、不写卡、不归档。
+- **保守漏判与边界**：本门以保守为先，名称候选为空（如纯隐式主体「这台双网口主机的验收已完成。」）或卡名仅出现在附件、路径、引文、工具等角色时保留原草稿，宁可少写也不伪造主体证据；合成例与离线重放不作为准确率承诺。合法开头锚点直达、candidate 核实路径（`require_system2=False`）、显式笔记先于 candidate、冲突守卫/`supersedes_id`/来源序均保持不变；`log` 模式模型确认仍只记 `would_route` 建议，默认 `CORTEX_FACT_ROUTING=log`、`CORTEX_BATCH_JUDGE` 关闭，生产未开放无锚点自动写卡、未部署或重启。能力已随 PR #142 合并。
+- **遗留**：issue #141 第二项「旧计划在时效窗口内已有后续完成证据」仍未实现；当前 main 无可追溯的计划→完成关联字段或规则，不把“更晚”当 `supersedes`，不夸称能识别已完成计划，留待后续独立设计与开放前复验。
 
 #### 同属性冲突、明确取代与可变状态暂缓（Issue #130 第三阶段 PR #136；Issue #138 PR #139）
 
@@ -430,7 +444,8 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 
 ## 9. 验证套件
 
-在仓库根目录以 Python 3.12 运行，需设置 `PYTHONPATH=.`，每个文件均可 `python tests/xxx.py` 直接执行。当前共 62 个测试文件（含 Issue #64 新增的 test_issue64_judge_contracts 与 test_issue64_judge_eval），其中 Issue #78 新增 `test_issue78_tombstone_history_rollback`（14 例：缓存例子的墓碑、历史、`decided_as` 边与回滚往返，显式推翻不重复留，各写卡路径写历史并标来源，回滚保留当前可见性且不碰草稿流，回滚的错误码与鉴权，`dry_run` 逐表一致且不写冷归档，旧库自动补建历史表，旧格式墓碑照常加载），Issue #83 新增 `test_issue83_seed_guard_and_system2_entries`（开关取值大小写与空白、默认 403 且不改库、开关打开后 200、配置 token 时 401 / 403 / 200、三个整理入口在同样环境变量下拿到相同的 System 2 配置、未配置时不报错并走规则折叠），Issue #84 新增 `test_issue84_plan_node_trace`（旧方案与现行方案原话追溯到现役卡、图检索解析不出时继续走兜底层、直达与 PPR 命中不受影响、群聊视图不返回私人卡、只认 `decided_as` 与现役卡），Issue #87 新增 `test_issue87_consolidate_out_of_lock`（整理中并发召回与写入、卡片被改时不覆盖、重复触发返回 `busy`、`dry_run` 不落库、异常时锁与互斥释放、批量判研不占锁），Issue #75 新增 `test_issue75_day_judge_log_only`（开关取值、`/health` 回显、默认降级与 candidate 不受影响、`apply` 行为不变、降级行被最近对话召回且不被折叠、MCP 路径不受影响、夜间整理跳过已过期行、清理端点 dry_run / 软删除 / 幂等 / 上限 / 鉴权），Issue #72 新增 `test_issue72_group_memory_gate`（chat_type 判定矩阵、服务端群聊视图过滤、PPR 与最近对话层不外泄、网关真实 session_id 格式下的客户端矩阵、旧服务端无回显不注入、服务端异常时的客户端二次过滤、会话切换继承、可见性端点、夜间整理与 seed 后保留、事故形态重放），其中 Issue #34 新增 `test_purge_protect_phase_hints`（草稿归档默认豁免待固化记录），Issue #37 新增 `test_recent_turns_recall`（普通对话轮召回、assistant 行排除、时间窗、显式事实优先、只读、文本裁剪、未命中仍 `NO_MATCH`），Issue #39 新增 `test_recent_turns_hardening`（代理隔离、NULL 历史行、零信息量行、停用词过滤、命中数排序），Issue #32 新增 `test_recall_scoring`（分词、打分、Top-K、时效排序与命中回写）与 `test_purge_before_date`（时间窗归档与一键脚本），Issue #44 E 项新增 `test_phase_a_config_sediment`（沉淀五要素、脱敏零泄漏、None 标记、Outbox 重放、召回闭环），Issue #44 PR4 新增 `test_batch_judge_candidates`（状态机写入语义、confidence/noul 双门槛分流、切片与批次校验、重试 failed 终态、candidate 核实折叠与禁改写、开关三态、召回通道排序与未核实标注、purge 保护与回填窗口强制），Issue #44 红线 3 落地为 `test_recall_single_gram_gate`（高频词嵌卡名不放行、正文单 gram 仍拦、双 gram 不变、全词别名/全名命中走直达层）；PR #49 在 `test_phase7_systemone_gates` 补鉴权熔断用例（401 熔断后跳过重试、TTL 到期恢复、5xx 不熔断）。PR #42 新增 `test_phase_a_auth_coverage`（`/v1/*` 端点的 401/403/正确凭据三态与未配置时全放行，当前覆盖 17 项请求，含 Issue #72 的可见性端点、Issue #75 的清理端点与 Issue #78 的历史、回滚端点），并在 `test_phase7_systemone_gates` 补全角问号本地规则用例、`test_bitemporal` 补 PPR 平行边能量等价用例。其余为：`test_bitemporal`、`test_phase1_mvp` 至 `test_phase8_consolidation_closure`，Phase A 的八个 `test_phase_a_*`（迁移 / Outbox / cortex_add / 规范化 / 镜像 / 熔断 / 鉴权覆盖 / 配置沉淀），Issue #25 的 `test_explicit_addition_consolidation`（慢波固化）与 `test_explicit_addition_recall`（召回可见性），以及 Issue #27 的 `test_prefetch_contract_and_fusion`（`living_states` 契约与未固化事实融合）。
+在仓库根目录以 Python 3.12 运行，需设置 `PYTHONPATH=.`，每个文件均可 `python tests/xxx.py` 直接执行。当前共 63 个测试文件（含 Issue #64 新增的 test_issue64_judge_contracts 与 test_issue64_judge_eval），其中 Issue #78 新增 `test_issue78_tombstone_history_rollback`（14 例：缓存例子的墓碑、历史、`decided_as` 边与回滚往返，显式推翻不重复留，各写卡路径写历史并标来源，回滚保留当前可见性且不碰草稿流，回滚的错误码与鉴权，`dry_run` 逐表一致且不写冷归档，旧库自动补建历史表，旧格式墓碑照常加载），Issue #83 新增 `test_issue83_seed_guard_and_system2_entries`（开关取值大小写与空白、默认 403 且不改库、开关打开后 200、配置 token 时 401 / 403 / 200、三个整理入口在同样环境变量下拿到相同的 System 2 配置、未配置时不报错并走规则折叠），Issue #84 新增 `test_issue84_plan_node_trace`（旧方案与现行方案原话追溯到现役卡、图检索解析不出时继续走兜底层、直达与 PPR 命中不受影响、群聊视图不返回私人卡、只认 `decided_as` 与现役卡），Issue #87 新增 `test_issue87_consolidate_out_of_lock`（整理中并发召回与写入、卡片被改时不覆盖、重复触发返回 `busy`、`dry_run` 不落库、异常时锁与互斥释放、批量判研不占锁），Issue #75 新增 `test_issue75_day_judge_log_only`（开关取值、`/health` 回显、默认降级与 candidate 不受影响、`apply` 行为不变、降级行被最近对话召回且不被折叠、MCP 路径不受影响、夜间整理跳过已过期行、清理端点 dry_run / 软删除 / 幂等 / 上限 / 鉴权），Issue #72 新增 `test_issue72_group_memory_gate`（chat_type 判定矩阵、服务端群聊视图过滤、PPR 与最近对话层不外泄、网关真实 session_id 格式下的客户端矩阵、旧服务端无回显不注入、服务端异常时的客户端二次过滤、会话切换继承、可见性端点、夜间整理与 seed 后保留、事故形态重放），其中 Issue #34 新增 `test_purge_protect_phase_hints`（草稿归档默认豁免待固化记录），Issue #37 新增 `test_recent_turns_recall`（普通对话轮召回、assistant 行排除、时间窗、显式事实优先、只读、文本裁剪、未命中仍 `NO_MATCH`），Issue #39 新增 `test_recent_turns_hardening`（代理隔离、NULL 历史行、零信息量行、停用词过滤、命中数排序），Issue #32 新增 `test_recall_scoring`（分词、打分、Top-K、时效排序与命中回写）与 `test_purge_before_date`（时间窗归档与一键脚本），Issue #44 E 项新增 `test_phase_a_config_sediment`（沉淀五要素、脱敏零泄漏、None 标记、Outbox 重放、召回闭环），Issue #44 PR4 新增 `test_batch_judge_candidates`（状态机写入语义、confidence/noul 双门槛分流、切片与批次校验、重试 failed 终态、candidate 核实折叠与禁改写、开关三态、召回通道排序与未核实标注、purge 保护与回填窗口强制），Issue #44 红线 3 落地为 `test_recall_single_gram_gate`（高频词嵌卡名不放行、正文单 gram 仍拦、双 gram 不变、全词别名/全名命中走直达层）；PR #49 在 `test_phase7_systemone_gates` 补鉴权熔断用例（401 熔断后跳过重试、TTL 到期恢复、5xx 不熔断）。PR #42 新增 `test_phase_a_auth_coverage`（`/v1/*` 端点的 401/403/正确凭据三态与未配置时全放行，当前覆盖 17 项请求，含 Issue #72 的可见性端点、Issue #75 的清理端点与 Issue #78 的历史、回滚端点），并在 `test_phase7_systemone_gates` 补全角问号本地规则用例、`test_bitemporal` 补 PPR 平行边能量等价用例。其余为：`test_bitemporal`、`test_phase1_mvp` 至 `test_phase8_consolidation_closure`，Phase A 的八个 `test_phase_a_*`（迁移 / Outbox / cortex_add / 规范化 / 镜像 / 熔断 / 鉴权覆盖 / 配置沉淀），Issue #25 的 `test_explicit_addition_consolidation`（慢波固化）与 `test_explicit_addition_recall`（召回可见性），以及 Issue #27 的 `test_prefetch_contract_and_fusion`（`living_states` 契约与未固化事实融合）。
 `test_issue133_routing_fair_retry` 另覆盖预算队尾、跨连接恢复、退避到期、输入变化、锚点与 scope 边界、并发冲突轮转、写入排序、dry_run 与异常回滚。
 `test_issue130_phase3_conflicts`（15 例）另覆盖同属性冲突、明确取代与时间证据分离、自然语言抽取、无法解析保守暂缓、无日期 / 无效时间 / 14 与 15 天边界、log 与 dry_run、历史与重复执行、锚点 / 旧不可变事实及 candidate 路径。
 `test_issue138_conflict_routing`（13 例）另覆盖两类冲突暂缓的持久公平进度与无冷却即时重判、失败退避边界、跨连接 log / apply 轮转、合法锚点绕过预算与未送模不记进度、dry_run、并发来源 / 目录复查与新进度保护、同批显式来源与时间戳顺序、log 建议隔离（合法锚点与 candidate，无论有无 `supersedes_id`）。
+`test_issue141_subject_evidence`（27 例）覆盖无锚点显式事实的原始名称候选与独立主体证据双约束、零候选/模型猜卡 fail closed、正例与别名/标题、后置限定/工具/存储/引用角色、字段/冒号换行/路径、有界引文与未闭合引号、日期/时间戳大小写与前缀、有/无「的」属性冲突正例、零冷却公平进度/跨连接轮转/dry_run、失败退避保护及锚点、candidate、log 与冲突边界；并同步强化 `test_issue130_explicit_subject_routing` 的无名称候选断言。
