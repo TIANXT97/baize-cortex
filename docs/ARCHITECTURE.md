@@ -102,7 +102,7 @@
 | `pick_winner` 选出明确领先者 | 只能确认该卡，不能改选第二名 |
 | 有候选但无明确领先者 | 只能从命中的候选中选一张 |
 | 无名称候选 | 不写卡；即使模型返回有效实体也以 `model_no_subject_evidence` 暂缓 |
-| 有命名候选但独立主体证据不含目标 | 以 `model_no_subject_evidence` 或 `model_candidate_mismatch` 暂缓，不写卡 |
+| 有命名候选但原始目标不在候选，或独立主体证据不含目标 | 以 `model_candidate_mismatch` 暂缓，不写卡；首次失败退避 6 小时 |
 
 - **时效与失败**：按 UTC 计算自 `created_at` 起已过的整天数。超过 14 个整天（满 15 天起）或时间缺失、类型错误、无法解析时，不调模型。目录为空、模型不可用、调用预算耗尽、超时、调用失败、返回空值或无效实体、选择与候选不符（`model_candidate_mismatch`）、无独立主体证据（`model_no_subject_evidence`）均暂缓，不按名称补写。
 - **整理报告**：`routing.items` 中，无法确认记为 `pending`，保留原因与 `model_answer` 供排查。默认 `CORTEX_FACT_ROUTING=log`，模型确认后也只记建议（`would_route`）。两者都保留来源记录，本次整理不写卡、不归档该行。只有显式设置为 `apply` 才允许模型结果进入写卡流程；当前仍未开放无锚点自动写入。合法锚点直达不受此开关限制。
@@ -118,8 +118,8 @@
 |---|---|
 | `model_cap` / `model_deadline` | 次数用完或已到期限，未调用，不计尝试或失败。来源隔离、超龄、坏时间和模型不可用也不增加尝试次数。 |
 | `model_retry_wait` | 输入未变且尚未到 `next_retry_at`（UTC），不调用，不延长等待。到期后重新参与排队，不保证立即调用。 |
-| `model_failed` / `model_unknown` / `model_candidate_mismatch` | 调用异常、答案无法确认或与候选不符。连续出现这些结果时依次等待 6、12、24、48 小时，之后保持 48 小时上限。 |
-| `model_no_subject_evidence`（已实际送模且模型返回有效实体） | 原始名称候选为空，或独立主体证据为空 / 不含目标：保留草稿、不写卡、不归档；记录 `last_outcome`、`attempts` 加一，`last_attempt_at` 与 `next_retry_at` 同为当前时刻（零冷却、参与公平轮转），不进入模型失败退避。未实际送模与 `dry_run` 不记进度；模型缺省、失败、空答案仍分别记原结果，不改判为无主体证据。 |
+| `model_failed` / `model_unknown` / `model_candidate_mismatch` | 调用异常、答案无法确认，或原始候选非空但模型目标不在候选、或独立主体证据非空但不含目标。连续出现这些结果时依次等待 6、12、24、48 小时，之后保持 48 小时上限。 |
+| `model_no_subject_evidence`（已实际送模且模型返回有效实体） | 仅在模型有效选卡后：原始名称候选为空，或原始候选通过但独立主体证据为空。这两种情况保留草稿、不写卡、不归档；记录 `last_outcome`、`attempts` 加一，`last_attempt_at` 与 `next_retry_at` 同为当前时刻（零冷却、参与公平轮转），不进入模型失败退避。未实际送模与 `dry_run` 不记进度；模型缺省、失败、空答案仍分别记原结果，不改判为无主体证据。 |
 | `would_route`（正式 `log`） | 已真实调用并得到建议，建议仍不写卡；输入不变时冷却 48 小时。正式 `log` 可持久化调度状态。 |
 | `attribute_conflict` / `attribute_unparsed`（已实际送模） | 进入冲突守卫后暂缓。记录 `last_outcome` 为对应原因、`attempts` 加一，`last_attempt_at` 与 `next_retry_at` 同为当前时刻：冷却为零，下一次整理即可重新判断；不进入模型失败退避，不写卡、不归档。未实际送模与 `dry_run` 不记进度（合法锚点直达既不消耗预算也不受此调度限制）。 |
 
@@ -133,12 +133,13 @@ SQLite 通过 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS scratchpad_routing` �
 
 针对无锚点显式事实，模型返回合法已知实体不再单独作为写卡依据；`DreamConsolidator._route_by_name_or_model` 在模型有效选卡后同时校核原始名称候选与 `baize/core/fact_router.py` 的 `subject_name_evidence` 独立主体证据。不新增表、列、接口、模型或预算阈值。
 
-- **原始候选硬约束**：模型目标必须属于原始 `rank_entities` 候选（有明确领先者时只能是该卡；有候选但无领先者时只能从命中卡中选）。原始候选为空（`name_result=no_match`）时，不论是否为日期元数据剥离出名称，一律以 `model_no_subject_evidence` 暂缓；绝不靠剥离前缀凭空造出主体。模型目标不在候选或独立证据中时记 `model_candidate_mismatch`。
+- **原始候选硬约束**：模型目标必须属于原始 `rank_entities` 候选（有明确领先者时只能是该卡；有候选但无领先者时只能从命中卡中选）。仅模型返回有效实体后，按 `consolidator.py:868–884` 的顺序判定：（1）原始候选为空（`name_result=no_match`）→ `model_no_subject_evidence`（即使日期元数据剥离出名称也不放行，绝不靠剥离前缀凭空造出主体）；（2）原始候选非空但目标不在其中 → `model_candidate_mismatch`；（3）原始候选通过后独立主体证据为空 → `model_no_subject_evidence`；（4）独立证据非空但不含目标 → `model_candidate_mismatch`。第 1、3 项是无证据，第 4 项不是“无证据”，而是已有主体证据但模型选错卡；第 2、4 项属于目标不符。
+- **原因与调度对照**：`model_no_subject_evidence`（仅第 1、3 项）在实际调用后只记公平进度、零冷却、不进入失败退避；`model_candidate_mismatch`（第 2、4 项）沿用模型失败退避，首次等待 6 小时，随后 12 / 24 / 48 小时。例：「家用主机验收完成。附件存放于 FileBox。」固定选 FileBox：原始候选包含 FileBox，但独立证据只支持家用主机，属第 4 项 `model_candidate_mismatch`，首次退避 6 小时。
 - **独立主体证据**：`subject_name_evidence` 只认在分句开头作为主体的卡名（支持明确主语并列、明确项目标题及文档中可确定的引号内项目名称），展示名与别名一致参与；排除后置限定、仅作工具/用途（如 `仅用于`、`作为`、`属于`）、存储位置、引用/历史回顾/转引/对比等非主体角色。字段标签（`附件路径：`、`备份路径：`、`参考文档：`、`引用：`）与值保留关联，冒号与换行不把字段值变成新主体；有界引文（`“”`、`「」`、`『』`、`‘’`、`"`、`《》`）内标点不切出新主体，引号未闭合保守返回空证据，引用外真实断言仍保留；名称后紧跟路径/文件类标点（`/`、`\`、`.`、全角 `／`）不当作主体谓语。仅分句开头的明确日期/时间元数据前缀可剥离（`YYYY-MM-DD`、`YYYY/MM/DD`、`YYYY.MM.DD`、中文年月日、可选时间戳 `T`/`t`/空格及括号/空白分隔），无分隔符 ASCII 粘连串（如 `2026-12-01FileBox ...`）不制造名称或证据。
 - **合成对照**（仅示例，非真实数据）：
   - 正例：`FileBox 的缩略图生成已完成。`、`FileBox：缩略图生成已完成。`、`2026-12-01T12:30:00 FileBox 的缩略图生成已完成。`、`FileBox 附件上传大小限制 20 MB。`（有/无「的」及之后的同属性冲突守卫）、`引用：“第一段。历史记录。”。FileBox 的缩略图生成已完成。`。
-  - 反例：`RiverLab 的缩略图生成已完成。`（零候选时模型回有效实体仍 `model_no_subject_evidence`）、`FileBox 仅用于存放附件。`、`FileBox 仅在历史回顾中被引用。`、`FileBox 相关附件已清理。`、`FileBox 相关附件存放于 FileBox。`、`引用：“第一段。FileBox 已完成验收。”`、未闭合引文、`附件路径：FileBox/hosts。`、`备份路径：\nFileBox/hosts。`、`2026-12-01FileBox 版本已经停用。`、`FileBox/hosts` 均留草稿、不写卡、不归档。
-- **保守漏判与边界**：本门以保守为先，名称候选为空（如纯隐式主体「这台双网口主机的验收已完成。」）或卡名仅出现在附件、路径、引文、工具等角色时保留原草稿，宁可少写也不伪造主体证据；合成例与离线重放不作为准确率承诺。合法开头锚点直达、candidate 核实路径（`require_system2=False`）、显式笔记先于 candidate、冲突守卫/`supersedes_id`/来源序均保持不变；`log` 模式模型确认仍只记 `would_route` 建议，默认 `CORTEX_FACT_ROUTING=log`、`CORTEX_BATCH_JUDGE` 关闭，生产未开放无锚点自动写卡、未部署或重启。能力已随 PR #142 合并。
+  - 反例：`RiverLab 的缩略图生成已完成。`（第 1 项零候选，模型回有效实体仍 `model_no_subject_evidence`）、`FileBox 仅用于存放附件。`、`FileBox 仅在历史回顾中被引用。`、`FileBox 相关附件已清理。`、`FileBox 相关附件存放于 FileBox。`、`引用：“第一段。FileBox 已完成验收。”`、未闭合引文、`附件路径：FileBox/hosts。`、`备份路径：\nFileBox/hosts。`、`2026-12-01FileBox 版本已经停用。`、`FileBox/hosts` 均留草稿、不写卡、不归档。
+- **保守漏判与边界**：本门以保守为先，名称候选为空（如纯隐式主体「这台双网口主机的验收已完成。」）或卡名仅出现在附件、路径、引文、工具等角色时保留原草稿，宁可少写也不伪造主体证据；它是保守确定性门，不是完整自然语言解析器，不承诺识别全部自然语言或准确率。合成例与离线重放仅作诊断信号，不作准确率承诺。合法开头锚点直达、candidate 核实路径（`require_system2=False`）、显式笔记先于 candidate、冲突守卫/`supersedes_id`/来源序均保持不变；`log` 模式模型确认仍只记 `would_route` 建议，默认 `CORTEX_FACT_ROUTING=log`、`CORTEX_BATCH_JUDGE` 关闭，生产未开放无锚点自动写卡、未部署或重启。能力已随 PR #142 合并。
 - **遗留**：issue #141 第二项「旧计划在时效窗口内已有后续完成证据」仍未实现；当前 main 无可追溯的计划→完成关联字段或规则，不把“更晚”当 `supersedes`，不夸称能识别已完成计划，留待后续独立设计与开放前复验。
 
 #### 同属性冲突、明确取代与可变状态暂缓（Issue #130 第三阶段 PR #136；Issue #138 PR #139）
