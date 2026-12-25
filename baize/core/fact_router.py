@@ -180,12 +180,12 @@ _SUBJECT_CLAUSE_SPLIT_CHARS = frozenset("，,。；;！!？?")
 _SUBJECT_NEWLINE_RE = re.compile(r"[\r\n]+")
 _SUBJECT_QUOTE_PAIRS = {"“": "”", "「": "」", "『": "』", "‘": "’", '"': '"', "《": "》"}
 _SUBJECT_PATH_PUNCT = frozenset("/\\.=&#%+_~@-／")
+_SUBJECT_DATE_RE = r"(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
+_SUBJECT_TIME_RE = r"(?:[ Tt]\d{1,2}:\d{2}(?::\d{2})?)?"
 _SUBJECT_METADATA_PREFIX_RE = re.compile(
     r"^\s*(?:"
-    r"[【\[（(《]\s*(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
-    r"(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?\s*[】\]）)》]"
-    r"|(?:\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{4}年\d{1,2}月\d{1,2}日)"
-    r"(?:[ T]\d{1,2}:\d{2}(?::\d{2})?)?"
+    r"[【\[（(《]\s*" + _SUBJECT_DATE_RE + _SUBJECT_TIME_RE + r"\s*[】\]）)》]"
+    r"|" + _SUBJECT_DATE_RE + _SUBJECT_TIME_RE + r"(?![a-z0-9])"
     r")\s*[-—:：]?\s*"
 )
 _SUBJECT_DETACHED_QUALIFIER_RE = re.compile(

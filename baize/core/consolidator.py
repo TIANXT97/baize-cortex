@@ -869,7 +869,9 @@ class DreamConsolidator:
         if target:
             if require_system2:
                 candidates = {winner} if winner else {item[0] for item in ranked}
-                if candidates and target not in candidates:
+                if not candidates:
+                    return {**result, "reason": "model_no_subject_evidence", "model_answer": answer}
+                if target not in candidates:
                     return {**result, "reason": "model_candidate_mismatch", "model_answer": answer}
                 evidence = {entity for entity, _ in subject_name_evidence(text, snap.names_by_entity)}
                 if not evidence:

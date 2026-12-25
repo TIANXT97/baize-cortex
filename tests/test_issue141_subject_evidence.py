@@ -634,6 +634,66 @@ def test_r4_metadata_prefix_variants_keep_leading_subject_only():
         assert subject_name_evidence(text, NAMES) == [], repr(text)
 
 
+def test_r5_zero_raw_candidates_cannot_pass_by_stripping_date_prefix():
+    glued = (
+        ("2026-12-01FileBox 版本已经停用。", "2026-12-01FileBox 版本已经停用。"),
+        ("2026-12-01T12:30:00FileBox 已停用。", "2026-12-01T12:30:00FileBox 已停用。"),
+        ("2026-12-01 12:30:00FileBox 已停用。", "2026-12-01 12:30:00FileBox 已停用。"),
+        ("2026/12/01FileBox 已停用。", "2026/12/01FileBox 已停用。"),
+        ("2026.12.01FileBox 已停用。", "2026.12.01FileBox 已停用。"),
+    )
+    for _, text in glued:
+        assert subject_name_evidence(text, NAMES) == [], text
+    for mode in ("log", "apply"):
+        for _, text in glued:
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["name_result"] == "no_match" and item["scores"] == []
+                assert item["model_attempted"] is True and item["model_answer"] == LIBRARY
+                _assert_no_write(conn, living, report, log_id, NO_EVIDENCE)
+                now = fixture.NOW.strftime(TIME_FORMAT)
+                assert _schedule(conn)[log_id] == (1, NO_EVIDENCE, now, now)
+                assert not os.path.exists(worker.archive_dir)
+
+    for llm, reason in ((fixture._LLM(""), "model_unknown"), (fixture._LLM(failure=True), "model_failed")):
+        with fixture._env(llm, "apply") as (conn, scratchpad, living, worker):
+            log_id = fixture._add(conn, scratchpad, "2026-12-01FileBox 版本已经停用。", age=1)
+            report = worker.run_consolidation()
+            _assert_no_write(conn, living, report, log_id, reason)
+            assert fixture._item(report, log_id)["reason"] != NO_EVIDENCE
+
+
+def test_r5_timestamp_case_bracket_and_spacing_pairs():
+    positives = (
+        "2026-12-01 FileBox 的缩略图生成已完成。",
+        "2026-12-01T12:30:00 FileBox 的缩略图生成已完成。",
+        "2026-12-01t12:30:00 FileBox 的缩略图生成已完成。",
+        "2026-12-01 12:30:00 FileBox 的缩略图生成已完成。",
+        "【2026-12-01】FileBox 的缩略图生成已完成。",
+        "[2026-12-01T12:30:00] FileBox 的缩略图生成已完成。",
+    )
+    for text in positives:
+        assert subject_name_evidence(text, NAMES), repr(text)
+    for mode, expected in (("log", "would_route"), ("apply", "written")):
+        for text in positives:
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["decision"] == expected and item["target"] == LIBRARY, (text, item)
+                assert item["scores"]
+                if mode == "apply":
+                    assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [log_id]
+                    assert report["archived_logs"] == 1
+                else:
+                    assert fixture._facts(living, LIBRARY) == []
+                    assert report["archived_logs"] == 0
+
+
 if __name__ == "__main__":
     tests = [value for name, value in sorted(globals().items()) if name.startswith("test_") and callable(value)]
     for test in tests:
