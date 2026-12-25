@@ -3,10 +3,11 @@ import gzip
 import json
 import os
 from contextlib import closing
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from baize.core.consolidator import DreamConsolidator
+from baize.core.fact_router import subject_name_evidence
 from baize.storage.db import init_db
 from tests import test_issue130_explicit_subject_routing as fixture
 
@@ -15,6 +16,7 @@ DEVICE = fixture.DEVICE
 OTHER = fixture.OTHER
 TIME_FORMAT = fixture.TIME_FORMAT
 NO_EVIDENCE = "model_no_subject_evidence"
+NAMES = {LIBRARY: ["资料存储", "FileBox"], DEVICE: ["家用主机"], OTHER: ["备用工具"]}
 
 
 def _schedule(conn):
@@ -177,43 +179,188 @@ def test_incidental_mentions_do_not_erase_a_genuine_subject_mention():
         assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [log_id]
 
 
-def test_evidence_gate_respects_dry_run_retry_rotation_and_log_isolation():
+def test_r2_review_counterexamples_fail_closed_and_positive_subject_survives():
+    blocked = (
+        "RiverLab 的缩略图生成已完成。FileBox 仅用于存放附件。",
+        "RiverLab 已完成验收。FileBox 仅在历史回顾中被引用。",
+    )
+    for mode in ("log", "apply"):
+        for text in blocked:
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["model_attempted"] is True and item["model_answer"] == LIBRARY
+                _assert_no_write(conn, living, report, log_id, NO_EVIDENCE)
+                assert report["archived_logs"] == 0 and not os.path.exists(worker.archive_dir)
+
+    positive = "FileBox 的缩略图生成已完成。附件存放于 FileBox。"
+    for mode, expected in (("log", "would_route"), ("apply", "written")):
+        llm = fixture._LLM(LIBRARY)
+        with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+            log_id = fixture._add(conn, scratchpad, positive, age=1)
+            report = worker.run_consolidation()
+            item = fixture._item(report, log_id)
+            assert item["decision"] == expected and item["via"] == "model" and item["target"] == LIBRARY
+            if mode == "apply":
+                assert [fact["id"] for fact in fixture._facts(living, LIBRARY)] == [log_id]
+                assert report["archived_logs"] == 1
+            else:
+                assert fixture._facts(living, LIBRARY) == [] and report["archived_logs"] == 0
+
+
+def test_r2_subject_name_evidence_rejects_non_subject_roles_and_keeps_aliases():
+    for text in (
+        "FileBox 附件存放于 FileBox。",
+        "另一台设备的验收已完成。FileBox 附件存放于 FileBox。",
+        "FileBox 历史方案回顾中提到该卡。",
+        "RiverLab 的缩略图生成已完成。FileBox 仅用于存放附件。",
+        "RiverLab 已完成验收。FileBox 仅在历史回顾中被引用。",
+    ):
+        assert subject_name_evidence(text, NAMES) == [], text
+    assert subject_name_evidence("FileBox 的缩略图生成已完成。附件存放于 FileBox。", NAMES) == [(LIBRARY, 7)]
+    assert subject_name_evidence("资料存储的缩略图生成已完成。", NAMES) == [(LIBRARY, 4)]
+    alias_names = {"proj:beta": ["贝塔路由网关", "ZetaPanel"]}
+    assert subject_name_evidence("ZetaPanel 的缩略图生成已完成。", alias_names) == [("proj:beta", 9)]
+
+
+def test_r2_postpositive_reference_tool_and_storage_roles_fail_closed():
+    roles = (
+        "FileBox 仅用于存放附件。",
+        "FileBox 仅在历史回顾中被引用。",
+        "FileBox 历史方案回顾中提到该卡。",
+        "FileBox 的旧方案回顾中被提到。",
+        "FileBox 作为归档工具保存了报告。",
+        "FileBox 仅作缓存工具。",
+        "FileBox 用于暂存附件。",
+        "FileBox 被旧记录引用。",
+        "FileBox 在历史回顾里被提及。",
+        "FileBox 的历史文档中提到该卡。",
+        "FileBox 临时目录用于暂存。",
+        "FileBox 相关附件已清理。",
+        "FileBox 附件存放于 FileBox。",
+        "FileBox 是归档工具。",
+    )
+    for role in roles:
+        text = "RiverLab 已完成验收。" + role
+        assert subject_name_evidence(text, NAMES) == [], text
+        for mode in ("log", "apply"):
+            llm = fixture._LLM(LIBRARY)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                assert fixture._item(report, log_id)["model_answer"] == LIBRARY
+                _assert_no_write(conn, living, report, log_id, NO_EVIDENCE)
+                assert not os.path.exists(worker.archive_dir)
+
+
+def test_r2_clear_subject_display_name_and_alias_positives_are_preserved():
+    cases = (
+        ("FileBox 的缩略图生成已完成。", LIBRARY),
+        ("资料存储的缩略图生成已完成。", LIBRARY),
+        ("备用工具的缩略图生成已完成。", OTHER),
+    )
+    for mode, expected in (("log", "would_route"), ("apply", "written")):
+        for text, target in cases:
+            llm = fixture._LLM(target)
+            with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
+                log_id = fixture._add(conn, scratchpad, text, age=1)
+                report = worker.run_consolidation()
+                item = fixture._item(report, log_id)
+                assert item["decision"] == expected and item["via"] == "model" and item["target"] == target
+                if mode == "apply":
+                    assert [fact["id"] for fact in fixture._facts(living, target)] == [log_id]
+                else:
+                    assert fixture._facts(living, target) == []
+
+
+def test_r2_evidence_deficiency_records_progress_without_cooldown_and_dry_run():
     for mode in ("log", "apply"):
         llm = fixture._LLM(LIBRARY)
         with fixture._env(llm, mode) as (conn, scratchpad, living, worker):
             log_id = fixture._add(conn, scratchpad, "RiverLab 的缩略图生成已完成。", age=1)
+            now = fixture.NOW.strftime(TIME_FORMAT)
             before = _database(conn)
             preview = worker.run_consolidation(dry_run=True)
             item = fixture._item(preview, log_id)
             assert preview["status"] == "dry_run" and item["reason"] == NO_EVIDENCE
-            assert item["decision"] == "pending" and _database(conn) == before
-            assert _schedule(conn) == {} and not os.path.exists(worker.archive_dir)
+            assert item["decision"] == "pending" and item["model_attempted"] is True
+            assert _database(conn) == before and _schedule(conn) == {}
+            assert len(llm.calls) == 1 and not os.path.exists(worker.archive_dir)
 
             first = worker.run_consolidation()
-            now = fixture.NOW.strftime(TIME_FORMAT)
             assert fixture._item(first, log_id)["reason"] == NO_EVIDENCE
-            row = _schedule(conn)[log_id]
-            assert row[0] == 1 and row[1] == NO_EVIDENCE and row[2] == now
-            assert row[3] > now
-            assert len(llm.calls) == 2
+            assert _schedule(conn)[log_id] == (1, NO_EVIDENCE, now, now)
+            assert len(llm.calls) == 2 and not os.path.exists(worker.archive_dir)
 
+            second = worker.run_consolidation()
+            second_item = fixture._item(second, log_id)
+            assert second_item["reason"] == NO_EVIDENCE and second_item["model_attempted"] is True
+            assert len(llm.calls) == 3
+            assert _schedule(conn)[log_id] == (2, NO_EVIDENCE, now, now)
+
+            snapshot = _database(conn)
+            again = worker.run_consolidation(dry_run=True)
+            assert fixture._item(again, log_id)["reason"] == NO_EVIDENCE
+            assert len(llm.calls) == 4 and _database(conn) == snapshot
+            assert _schedule(conn)[log_id] == (2, NO_EVIDENCE, now, now)
+
+
+def test_r2_true_failure_outcomes_keep_original_backoff_semantics():
+    cases = (
+        (lambda: fixture._LLM(failure=True), "model_failed"),
+        (lambda: fixture._LLM(""), "model_unknown"),
+        (lambda: fixture._LLM(DEVICE), "model_candidate_mismatch"),
+    )
+    for make_llm, reason in cases:
+        llm = make_llm()
+        with fixture._env(llm, "apply") as (conn, scratchpad, living, worker):
+            log_id = fixture._add(conn, scratchpad, "FileBox 的缩略图生成已完成。", age=1)
+            report = worker.run_consolidation()
+            assert fixture._item(report, log_id)["reason"] == reason
+            now = fixture.NOW
+            row = _schedule(conn)[log_id]
+            assert row[0] == 1 and row[1] == reason and row[2] == now.strftime(TIME_FORMAT)
+            due = datetime.strptime(row[3], TIME_FORMAT).replace(tzinfo=timezone.utc)
+            assert due == now + timedelta(hours=6), (reason, row)
+            calls = len(llm.calls)
             waiting = worker.run_consolidation()
             assert fixture._item(waiting, log_id)["reason"] == "model_retry_wait"
-            assert _schedule(conn)[log_id] == row and len(llm.calls) == 2
+            assert len(llm.calls) == calls
 
-            path = conn.execute("PRAGMA database_list").fetchone()[2]
-            conn.close()
-            with closing(init_db(path)) as reopened, mock.patch.object(
-                fixture, "NOW", fixture.NOW + timedelta(days=1)
-            ):
-                fresh_llm = fixture._LLM(LIBRARY)
-                fresh = DreamConsolidator(reopened, worker.archive_dir, fresh_llm)
-                rotated = fresh.run_consolidation()
-                assert fixture._item(rotated, log_id)["reason"] == NO_EVIDENCE
-                assert len(fresh_llm.calls) == 1
-                state = _schedule(reopened)
-                assert state[log_id][0] == 2 and state[log_id][1] == NO_EVIDENCE
-                assert fixture._facts(fresh.living, LIBRARY) == []
+
+def test_r2_evidence_deficiency_rotates_fairly_across_connections():
+    llm = fixture._LLM(LIBRARY)
+    with fixture._env(llm, "log") as (conn, scratchpad, living, worker):
+        texts = {fixture._add(conn, scratchpad, f"RiverLab 的第{n}项验收已完成。", age=1):
+                 f"RiverLab 的第{n}项验收已完成。" for n in range(1, 13)}
+        ids = list(texts)
+        now = fixture.NOW.strftime(TIME_FORMAT)
+        first = worker.run_consolidation()
+        called = [next(i for i, text in texts.items() if text in user) for _, user in llm.calls]
+        assert called == ids[:10]
+        assert first["routing"]["summary"]["pending_reasons"] == {NO_EVIDENCE: 10, "model_cap": 2}
+        state = _schedule(conn)
+        assert set(state) == set(ids[:10])
+        assert all(state[i] == (1, NO_EVIDENCE, now, now) for i in ids[:10])
+        assert first["archived_logs"] == 0 and not os.path.exists(worker.archive_dir)
+
+        path = conn.execute("PRAGMA database_list").fetchone()[2]
+        conn.close()
+        with closing(init_db(path)) as reopened, mock.patch.object(fixture, "NOW", fixture.NOW):
+            fresh_llm = fixture._LLM(LIBRARY)
+            fresh = DreamConsolidator(reopened, worker.archive_dir, fresh_llm)
+            second = fresh.run_consolidation()
+            called_again = [next(i for i, text in texts.items() if text in user) for _, user in fresh_llm.calls]
+            assert called_again == ids[10:] + ids[:8]
+            assert second["routing"]["summary"]["pending_reasons"] == {NO_EVIDENCE: 10, "model_cap": 2}
+            state = _schedule(reopened)
+            assert state[ids[10]] == (1, NO_EVIDENCE, now, now)
+            assert state[ids[7]] == (2, NO_EVIDENCE, now, now)
+            assert state[ids[8]] == (1, NO_EVIDENCE, now, now)
+            assert fixture._facts(fresh.living, LIBRARY) == []
+            assert second["archived_logs"] == 0 and not os.path.exists(worker.archive_dir)
 
 
 def test_log_suggestions_stay_isolated_from_later_anchor_write():

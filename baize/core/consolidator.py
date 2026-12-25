@@ -237,11 +237,11 @@ class _RouteRetry(NamedTuple):
             delay = timedelta(0)
         elif outcome == "would_route":
             delay = timedelta(hours=48)
+        elif outcome == "model_no_subject_evidence":
+            delay = timedelta(0)
         else:
             delay = timedelta(hours=6)
-            if previous and previous.last_outcome in (
-                "model_failed", "model_unknown", "model_candidate_mismatch", "model_no_subject_evidence",
-            ):
+            if previous and previous.last_outcome in ("model_failed", "model_unknown", "model_candidate_mismatch"):
                 last = datetime.strptime(previous.last_attempt_at, _TIME_FORMAT)
                 due = datetime.strptime(previous.next_retry_at, _TIME_FORMAT)
                 delay = min(timedelta(hours=48), max(delay, 2 * (due - last)))
