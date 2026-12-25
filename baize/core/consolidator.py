@@ -245,6 +245,12 @@ class _RouteRetry(NamedTuple):
         now = datetime.now(timezone.utc)
         return cls(input_hash, attempts, outcome, now.strftime(_TIME_FORMAT), (now + delay).strftime(_TIME_FORMAT))
 
+    @classmethod
+    def after_guard(cls, input_hash: str, previous: Optional["_RouteRetry"], outcome: str) -> "_RouteRetry":
+        attempts = previous.attempts + 1 if previous else 1
+        now = datetime.now(timezone.utc).strftime(_TIME_FORMAT)
+        return cls(input_hash, attempts, outcome, now, now)
+
 
 def _load_retries(conn: sqlite3.Connection, ids: List[int]) -> Dict[int, _RouteRetry]:
     retries = {}
@@ -919,6 +925,14 @@ class DreamConsolidator:
             created = log["created_at"] if isinstance(log["created_at"], str) else ""
             return min(created, now), 0, log["id"]
 
+        def detail_for(route: Dict[str, Any], attempted: bool, next_retry_at: Optional[str]) -> Dict[str, Any]:
+            return {
+                "model_attempted": attempted, "next_retry_at": next_retry_at,
+                "ranked": route["ranked"], "anchor_note": route["note"], "anchor_name": route["anchor_name"],
+                "name_result": route["name_result"], "model_answer": route["model_answer"],
+            }
+
+        guarded: List[Dict[str, Any]] = []
         for log in sorted(logs, key=queue_order):
             scope_reason = _source_scope_skip_reason(log)
             if scope_reason:
@@ -949,48 +963,12 @@ class DreamConsolidator:
             attempted = routing.budget.calls > before
             next_retry_at = retry.next_retry_at if retry and route["reason"] == "model_retry_wait" else None
 
-            fact: Optional[Dict[str, Any]] = None
-            guard_reason: Optional[str] = None
-            if route["target"] is not None:
-                fact = {
-                    "id": log["id"], "text": log["raw_text"], "category": log.get("category"),
-                    "reason": log.get("reason"), "created_at": log["created_at"],
-                }
-                if route["via"] in ("name", "model"):
-                    fact["routed_by"] = route["via"]
-                supersedes_id = log.get("supersedes_id")
-                if isinstance(supersedes_id, int) and not isinstance(supersedes_id, bool):
-                    fact["supersedes_id"] = supersedes_id
-                guard_reason = guard.check(
-                    route["target"], fact, conservative_unparsed=route["via"] != "anchor",
-                )
-
-            if guard_reason:
-                detail = {
-                    "model_attempted": attempted, "next_retry_at": next_retry_at,
-                    "ranked": route["ranked"], "anchor_note": route["note"], "anchor_name": route["anchor_name"],
-                    "name_result": route["name_result"], "model_answer": route["model_answer"],
-                }
-                skip_reason = _CONFLICT_SKIP_REASON if guard_reason == _CONFLICT_REASON else _UNPARSED_SKIP_REASON
-                skipped.append({"id": log["id"], "kind": "deferred", "reason": skip_reason})
-                routing.add(
-                    log, "explicit", "pending", target=route["target"], via=route["via"],
-                    reason=guard_reason, **detail,
-                )
-                continue
-
-            if attempted and not routing.dry_run and route["target"] and routing.mode == ROUTING_APPLY:
-                routing.confirmed[log["id"]] = _RouteRetry.after_call(input_hash, retry, "confirmed")
-            elif attempted and not routing.dry_run:
-                update = _RouteRetry.after_call(input_hash, retry, route["reason"] or "would_route")
-                routing.retry_updates[log["id"]] = update
-                next_retry_at = update.next_retry_at
-            detail = {
-                "model_attempted": attempted, "next_retry_at": next_retry_at,
-                "ranked": route["ranked"], "anchor_note": route["note"], "anchor_name": route["anchor_name"],
-                "name_result": route["name_result"], "model_answer": route["model_answer"],
-            }
             if route["target"] is None:
+                if attempted and not routing.dry_run:
+                    update = _RouteRetry.after_call(input_hash, retry, route["reason"] or "would_route")
+                    routing.retry_updates[log["id"]] = update
+                    next_retry_at = update.next_retry_at
+                detail = detail_for(route, attempted, next_retry_at)
                 skipped.append({
                     "id": log["id"], "kind": "unrouted",
                     "reason": _unrouted_reason(
@@ -999,6 +977,52 @@ class DreamConsolidator:
                 })
                 routing.add(log, "explicit", "pending", reason=route["reason"], **detail)
                 continue
+
+            fact: Dict[str, Any] = {
+                "id": log["id"], "text": log["raw_text"], "category": log.get("category"),
+                "reason": log.get("reason"), "created_at": log["created_at"],
+            }
+            if route["via"] in ("name", "model"):
+                fact["routed_by"] = route["via"]
+            supersedes_id = log.get("supersedes_id")
+            if isinstance(supersedes_id, int) and not isinstance(supersedes_id, bool):
+                fact["supersedes_id"] = supersedes_id
+            guarded.append({
+                "log": log, "route": route, "fact": fact, "attempted": attempted,
+                "next_retry_at": next_retry_at, "input_hash": input_hash, "retry": retry,
+            })
+
+        # Model calls stay in fair queue order; same-batch acceptance follows source order.
+        for entry in sorted(guarded, key=lambda item: _fact_order(item["log"])):
+            log = entry["log"]
+            route = entry["route"]
+            fact = entry["fact"]
+            attempted = entry["attempted"]
+            next_retry_at = entry["next_retry_at"]
+            input_hash = entry["input_hash"]
+            retry = entry["retry"]
+            guard_reason = guard.check(
+                route["target"], fact, conservative_unparsed=route["via"] != "anchor",
+            )
+            if guard_reason:
+                detail = detail_for(route, attempted, next_retry_at)
+                skip_reason = _CONFLICT_SKIP_REASON if guard_reason == _CONFLICT_REASON else _UNPARSED_SKIP_REASON
+                skipped.append({"id": log["id"], "kind": "deferred", "reason": skip_reason})
+                routing.add(
+                    log, "explicit", "pending", target=route["target"], via=route["via"],
+                    reason=guard_reason, **detail,
+                )
+                if attempted and not routing.dry_run:
+                    routing.retry_updates[log["id"]] = _RouteRetry.after_guard(input_hash, retry, guard_reason)
+                continue
+
+            if attempted and not routing.dry_run and routing.mode == ROUTING_APPLY:
+                routing.confirmed[log["id"]] = _RouteRetry.after_call(input_hash, retry, "confirmed")
+            elif attempted and not routing.dry_run:
+                update = _RouteRetry.after_call(input_hash, retry, "would_route")
+                routing.retry_updates[log["id"]] = update
+                next_retry_at = update.next_retry_at
+            detail = detail_for(route, attempted, next_retry_at)
             if route["via"] in ("name", "model") and routing.mode != ROUTING_APPLY:
                 skipped.append({
                     "id": log["id"], "kind": "deferred",
@@ -1013,7 +1037,6 @@ class DreamConsolidator:
             )
             plan = self._plan_for(plans, by_entity, route["target"])
             plan["logs"].append(log)
-            assert fact is not None
             plan.setdefault("facts", []).append(fact)
             guard.accept(route["target"], fact)
         return skipped
