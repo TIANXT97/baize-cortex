@@ -2,6 +2,14 @@
 
 按合并时间倒序记录。每个功能 PR 合并后，补一个 `docs/*` 分支同步本文件、`README.md` 与 `docs/ARCHITECTURE.md`，同样走 PR 合并。
 
+## 2027-01-01
+
+### 新增：无锚点显式事实暂缓闸门（CORTEX_UNANCHORED_EXPLICIT）
+- **背景**：无锚点显式笔记在夜间整理中仍会进入名字匹配与模型选卡（受 #130 / #133 / #141 约束）。本次为这类笔记提供一个可选的直接暂缓开关：默认关闭，现有路由行为零变化。
+- **行为**：环境变量 `CORTEX_UNANCHORED_EXPLICIT` 严格等于 `defer` 时，`DreamConsolidator` 对私聊显式笔记要求合法开头锚点：缺锚记 `anchor_missing`、使用保留锚 `proj:general_decisions` 记 `anchor_reserved`，两者都直接暂缓，不调选卡模型、不消耗预算、不写 `scratchpad_routing` 进度、不写卡、不归档、不清退；草稿留在热表仍以未固化事实被召回。`log`、`apply`、`dry_run` 同样只报告。
+- **边界**：合法开头锚点直达、`anchor_unknown` / `anchor_ambiguous`、来源隔离、已过期 / 同批 `supersedes_id` 的 `superseded`、探索句 `exploratory` 的原有先后判断均不变；candidate 核实路径不受影响。未设置或取值不等于 `defer` 时保持原行为。
+- **范围与测试**：功能提交 58ea87c 仅改 `baize/core/consolidator.py` 并新增 `tests/test_explicit_anchor_gate.py`（6 例），未改表结构、接口、默认配置；本条目为合并后的配套文档同步，不新增功能或测试代码。
+
 ## 2026-12-25
 
 ### 修复：无锚点显式事实须满足原始名称候选与独立主体证据（#141，PR #142）

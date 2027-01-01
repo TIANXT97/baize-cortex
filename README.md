@@ -103,6 +103,10 @@
 - **合成对照**（非真实数据）：正例 `FileBox 的缩略图生成已完成。`、`FileBox：缩略图生成已完成。`、`2026-12-01T12:30:00 FileBox 的缩略图生成已完成。`、`FileBox 附件上传大小限制 20 MB。`；反例 `RiverLab 的缩略图生成已完成。`、`FileBox 仅用于存放附件。`、`引用：“第一段。FileBox 已完成验收。”`、`附件路径：FileBox/hosts。`、`2026-12-01FileBox 版本已经停用。`。详见[架构文档 §2.4](docs/ARCHITECTURE.md#24-layer-3-慢波合成睡眠-dream-consolidation)。
 - **不变边界**：合法开头锚点仍直达；candidate 核实、显式先于 candidate、冲突守卫/`supersedes_id`/来源序、`log` 仅记 `would_route` 建议与 `dry_run` 只报告均不变；默认 `CORTEX_FACT_ROUTING=log`、`CORTEX_BATCH_JUDGE` 关闭，能力已随 PR #142 合并，不代表已部署或已开放自动写卡。旧计划“后续完成证据”仍待独立设计，不声称能识别已完成计划。
 
+#### 无锚点显式笔记可暂缓归卡（CORTEX_UNANCHORED_EXPLICIT=defer）
+
+把 `CORTEX_UNANCHORED_EXPLICIT` 设为 `defer` 后，夜间整理遇到没有合法开头锚点的私聊显式笔记，不再进入名字匹配或模型选卡：缺锚记 `anchor_missing`，使用保留锚 `proj:general_decisions` 记 `anchor_reserved`，两者都直接暂缓。暂缓项不调模型（不消耗选卡预算）、不记调度进度，不写卡、不归档、不清退，草稿留在热表仍以未固化事实被召回；`log`、`apply` 与 `dry_run` 同样只报告。合法开头锚点直达、`anchor_unknown` / `anchor_ambiguous`、来源隔离、已过期 / 被取代与探索句的原有判断均不变，candidate 核实路径也不受此开关影响。未设置或取值不等于 `defer` 时保留原有行为。
+
 ---
 
 ## ⚡ 双系统协同：System 1 (直觉) + System 2 (深思)
@@ -144,6 +148,7 @@ pip install -r requirements.txt
 | `CORTEX_BATCH_JUDGE` | 夜间批量判研总开关，`1` / `true` / `on` 开启 | 关闭 |
 | `CORTEX_LLM_URL`、`CORTEX_LLM_KEY` | System 2（慢波合成、批量判研、candidate 核实）使用的 OpenAI 兼容网关地址与密钥，需同时设置 | 定案抽取降级为正则规则；无锚点显式笔记暂缓归卡；批量判研与 candidate 核实不运行 |
 | `CORTEX_FACT_ROUTING` | 控制模型选卡结果是否进入写卡流程，不影响合法开头锚点直达 | `log`，模型只给建议；正式整理可保存调度进度 |
+| `CORTEX_UNANCHORED_EXPLICIT` | 值为 `defer` 时，无合法开头锚点的显式笔记（含使用保留锚 `proj:general_decisions`）不调选卡模型、不记调度进度，直接暂缓归卡（`anchor_missing` / `anchor_reserved`），草稿保留可召回 | 保持原有行为：无锚点显式笔记按名字匹配与模型选卡规则处理 |
 | `CORTEX_REASONING_MODEL` | System 2 使用的模型名 | 使用代码内置默认值（见 `baize/intelligence/phase_detector.py`） |
 | `CORTEX_AGENT_TOKENS` | 凭据表，格式 `token:agent_id,token2:agent_id2` | 不校验，所有写入归属 `default` |
 | `CORTEX_ALLOW_ADMIN_SEED` | 是否放行 `POST /v1/admin/seed`，`1` / `true` / `on` 放行 | 拒绝（403） |
@@ -463,6 +468,7 @@ baize-cortex/
 │   ├── test_issue133_routing_fair_retry.py # Issue #133: 归卡轮转、退避、并发复查与写入顺序
 │   ├── test_issue138_conflict_routing.py # Issue #138: 冲突暂缓调度进度、来源序采信与 log 建议隔离
 │   ├── test_issue141_subject_evidence.py # Issue #141: 无锚点显式事实的原始候选约束、独立主体证据与零冷却调度
+│   ├── test_explicit_anchor_gate.py # 无锚点显式事实暂缓闸门: CORTEX_UNANCHORED_EXPLICIT=defer 暂缓原因与草稿可召回
 │   ├── test_issue105_resident_layer.py # Issue #105: 常驻层 (校验 / 增查改删与历史 / 预算 / 群聊只给 group_ok / 插件取块 / 导入脚本)
 │   ├── test_issue105_pr2_*.py      # Issue #105 PR2: 外迁 (字数 / 阈值 / 挑选 / 备份 / 权限属主 / 回滚)、触发点与写失败兜底、与 Hermes 抢锁并发、常驻层合并降级
 │   ├── test_issue75_day_judge_log_only.py # Issue #75: 白天判定器只记日志 (CORTEX_DAY_JUDGE) 与草稿行软清理
@@ -505,6 +511,7 @@ baize-cortex/
 - [x] **Issue #130 第三阶段：同属性冲突与可变状态暂缓（PR #136）** —— 落卡前核对同属性冲突，仅明确 `supersedes_id` 可取代；无日期 / 超龄与无法解析的可变状态保守暂缓，原草稿留存；能力已合并，生产仍为 `log`、批量判研关闭
 - [x] **Issue #138：冲突暂缓调度进度与同批来源序采信（PR #139）** —— 冲突 / 无法解析暂缓在真实送模后持久记入公平轮转、保留原因且不计为模型失败，可立即重判；同批可写显式事实按 `(created_at, id)` 采信，`log` 建议不进入冲突守卫事实表
 - [x] **Issue #141：无锚点显式事实须具备独立主体证据（PR #142）** —— 取消零名称候选直接模型落卡；模型有效选卡后须同时满足原始名称候选与独立主体证据，无证据 `model_no_subject_evidence` 保留草稿、零冷却公平轮转，失败退避、合法锚点与 candidate 边界不变；旧计划完成状态识别尚未实现
+- [x] **无锚点显式事实暂缓闸门（CORTEX_UNANCHORED_EXPLICIT）** —— 设为 `defer` 时缺锚 / 保留锚显式笔记不调模型直接暂缓（`anchor_missing` / `anchor_reserved`），不记调度进度、不写卡不归档，草稿保持可召回；默认关闭，现有路由行为零变化
 - [x] **README 快速开始** —— 安装、环境变量、启动、定时任务、插件部署与升级说明
 - [ ] **Issue #64: System 2 批量判研准召定线与慢波 candidate 闭环** —— 已完成 PR #65（只读评测引擎 judge_eval、布尔校验/标签保留契约硬化）与 PR #68（提示词定案与事实边界对齐）；NAS 侧黄金集复核已完成，PR #70（提示词 v3，草稿）实测三轮准确率 73%~74%，未达 95% 准入线，事实候选留存仍不稳；`CORTEX_BATCH_JUDGE` 继续保持 off，待准召达标后再受控启用
 - [ ] **后续: 全量生产平滑割接** —— 现役存量数据提纯与全场景持续演化(原路线图中的 Phase 6 编号已被别名提纯占用,此项改为不编号待排期)
