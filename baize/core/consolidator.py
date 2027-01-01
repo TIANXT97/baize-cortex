@@ -425,6 +425,8 @@ def _routing_names(state: Dict[str, Any]) -> List[str]:
 
 
 _ANCHOR_UNROUTED_REASONS = {
+    "anchor_missing": "缺少开头锚点,留在热表待分拣,请在正文开头补上 proj:卡名",
+    "anchor_reserved": "proj:general_decisions 是保留锚点,留在热表待分拣,请改用目标卡的 proj:卡名",
     "anchor_unknown": "开头锚点对不上任何卡,不按名字或模型猜,留在热表待建卡或改写",
     "anchor_ambiguous": "开头锚点归一后对上多张卡,不猜,留在热表待分拣",
     "model_no_subject_evidence": (
@@ -814,12 +816,12 @@ class DreamConsolidator:
         self, text: str, index: Dict[str, str], snap: _Snapshot, verdict_entity: Any = None, *,
         anchor_map: Optional[Dict[str, Set[str]]] = None, budget: Optional[_ModelBudget] = None,
         created_at: Optional[str] = None, require_system2: bool = False,
-        retry: Optional[_RouteRetry] = None,
+        retry: Optional[_RouteRetry] = None, require_anchor: bool = False,
     ) -> Dict[str, Any]:
         """未固化事实归哪张卡:开头锚点 > 候选核实给出的实体 > 名字候选/System 2。
 
         开头锚点归一后对不上或对上多张卡时直接留待,不走名字匹配、不调模型、不采信候选核实的实体。
-        显式事实可要求 System 2 确认名字候选;超过时效或无法解析时间时留待,不删除来源记录。
+        显式事实要求锚点时,缺锚或使用保留锚点直接留待。否则由 System 2 确认名字候选。
         """
         name = leading_anchor_name(text)
         anchor_name = f"proj:{name}" if name is not None else None
@@ -832,6 +834,9 @@ class DreamConsolidator:
                 stop = f"anchor_{status}"
                 return {**self._routed(None, None, [], stop), "reason": stop, "anchor_name": anchor_name}
             note = "reserved_anchor"
+        if require_anchor:
+            reason = "anchor_missing" if name is None else "anchor_reserved"
+            return {**self._routed(None, None, [], note), "reason": reason, "anchor_name": anchor_name}
         result = self._route_by_name_or_model(
             text, index, snap, verdict_entity, note, budget, created_at, require_system2=require_system2, retry=retry,
         )
@@ -926,6 +931,7 @@ class DreamConsolidator:
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
+        require_anchor = os.environ.get("CORTEX_UNANCHORED_EXPLICIT") == "defer"
         now = datetime.now(timezone.utc).strftime(_TIME_FORMAT)
         superseded_ids = {
             log.get("supersedes_id") for log in logs
@@ -971,7 +977,7 @@ class DreamConsolidator:
                 retry = None
             before = routing.budget.calls
             route = self._route_fact(
-                log["raw_text"], index, snap, anchor_map=anchor_map,
+                log["raw_text"], index, snap, anchor_map=anchor_map, require_anchor=require_anchor,
                 budget=routing.budget, created_at=log["created_at"], require_system2=True, retry=retry,
             )
             attempted = routing.budget.calls > before
