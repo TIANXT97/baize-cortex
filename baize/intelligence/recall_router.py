@@ -3,8 +3,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
-from functools import lru_cache
+from collections import Counter
 from datetime import datetime, timezone
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
 from baize.core.living_state import LivingStateManager
@@ -16,6 +17,7 @@ from baize.intelligence.ppr_engine import PPREngine
 _PARTICLES = ("的", "什么", "怎么", "定的", "呢", "吗", "吧", "啊")
 _TOKEN_RE = re.compile(r"[一-鿿A-Za-z0-9_]{2,}")
 _CJK_RUN_RE = re.compile(r"[一-鿿]{2,}")
+_NAME_WORD_RE = re.compile(r"[a-z0-9]{3,}")
 _DECAY_PER_DAY = 0.05
 _RECENT_TURNS_CONFIDENCE = 0.35
 _RECENT_TURNS_MAX = 3
@@ -43,10 +45,13 @@ _GENERIC_TERMS = frozenset(_RECENT_TURN_STOPWORDS | {
     "现在", "目前", "当前", "之前", "之后", "以后", "以前", "最近", "今天", "昨天", "明天", "时候",
     "知道", "觉得", "看看", "看到", "想要", "希望", "开始", "进行", "使用", "通过", "关于", "对于", "出现", "发现", "变成",
     "成为", "起来", "出来", "过来", "下去", "上去",
+    "继续", "接着", "动手", "去做", "去搞", "搞定", "做完", "你有", "我有", "他有",
+    "进去", "进来", "放进", "加进", "挂进", "移进", "放入", "加入", "加上", "挂上",
     "问题", "东西", "事情", "情况", "地方", "方面", "部分", "结果", "原因", "办法", "方式", "方法", "意思", "感觉", "样子",
     "什么", "怎么", "为什么", "多少", "哪个", "哪里", "是否", "是不是", "有没有", "能不能", "会不会", "可不可以",
 })
 _GENERIC_ENGLISH = frozenset({
+    "ai", "api", "mcp", "sdk", "cli", "http", "https",
     "the", "is", "to", "of", "and", "in", "it", "this", "that", "you", "are", "for", "with", "can", "not", "ok", "yes", "no",
     "do", "be", "on", "at", "as", "an", "or", "if", "so", "we", "my", "me", "he", "she", "they", "was", "were", "has", "have",
 })
@@ -132,15 +137,23 @@ def _fact_evidence(facts: List[str], tokens: List[str], words: set) -> int:
     texts = [f.lower() for f in facts]
     if len(texts) >= _FACT_COMMON_MIN_FACTS:
         usable = [t for t in usable if sum(1 for x in texts if t.lower() in x) <= _FACT_COMMON_RATIO * len(texts)]
-    keep = set(usable)
+    fragments = set(usable) - words
+    # #156 两个碎片只有在查询和同一条事实中都连成短语，才可独立放行（如「何时重启服务」）。
+    phrases = {
+        word[i:i + 4]
+        for word in words for i in range(len(word) - 3)
+        if word[i:i + 2] in fragments and word[i + 2:i + 4] in fragments
+    }
     best = 0
     for text in texts:
         weight = 0
         for t in usable:
             if t in words and t.lower() in text:
                 weight += 2 if len(t) >= 3 else 1
-        weight += _disjoint_grams(words, keep, text)
-        best = max(best, weight)
+        grams = _disjoint_grams(words, fragments, text)
+        if not weight and grams == 2 and not any(phrase in text for phrase in phrases):
+            continue
+        best = max(best, weight + grams)
     return best
 
 def _decay(updated_at: Optional[str], now: datetime) -> float:
@@ -358,18 +371,39 @@ class CognitiveRecallRouter:
         self, query: str, states: Optional[List[Dict[str, Any]]] = None
     ) -> List[Dict[str, Any]]:
         stripped = _strip_particles(query)
-        matched = []
+        words = set(_NAME_WORD_RE.findall(query.casefold())) - _GENERIC_ENGLISH
+        if stripped.isascii() and stripped.isalnum() and not words:
+            return []
+        counts = Counter()
+        candidates = []
         for state in (self.living.list_active_states() if states is None else states):
-            names = [state["display_name"], *state["metadata"].get("aliases", [])]
-            if any(name and self._name_matches(name, query, stripped) for name in names):
-                matched.append(state)
-        return matched
+            display = state["display_name"] or ""
+            aliases = [a for a in state["metadata"].get("aliases", []) if isinstance(a, str)]
+            direct = any(name and self._name_matches(name, query, stripped) for name in [display, *aliases])
+            display_hits = set()
+            if words:
+                # #156 只从展示名引入新词。复合别名也参与消歧，同一卡内重复出现只计一次。
+                display = display.casefold()
+                card_words = set(_NAME_WORD_RE.findall(display))
+                if display != state["entity_id"].casefold():
+                    display_hits = words & card_words
+                for alias in aliases:
+                    card_words.update(_NAME_WORD_RE.findall(alias.casefold()))
+                counts.update(words & card_words)
+            if direct or display_hits:
+                candidates.append((state, direct, display_hits))
+        return [state for state, direct, hits in candidates if direct or any(counts[w] == 1 for w in hits)]
 
     @staticmethod
     def _name_matches(name: str, query: str, stripped: str) -> bool:
-        if name in query or name in stripped:
+        name = name.casefold()
+        if name in query.casefold() or name in stripped.casefold():
             return True
-        return len(name) >= 4 and bool(stripped) and stripped in name
+        # 英数片段须走上面的整词与唯一性检查，不能靠反向子串匹配绕过。
+        return (
+            len(name) >= 4 and bool(_CJK_RUN_RE.fullmatch(stripped))
+            and stripped not in _GENERIC_TERMS and stripped in name
+        )
 
     def _rank(
         self,
