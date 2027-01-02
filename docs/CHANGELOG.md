@@ -18,6 +18,11 @@
 ### 修复：#141 第二项——旧计划已有更晚的完成记录时暂缓（PR #157）
 - 新增 `baize/core/plan_lifecycle.py::plan_completed_later`（确定性词法，不调模型、不加表/列）：无锚点显式事实经模型归卡（`via=model`）写入前，若本条是当前待办 / 计划且同卡已有严格更晚（或同批按 `_fact_order` 靠后）的同对象完成证据，则留草稿、`routing` 记 `pending` + `reason=plan_completed_later`，`skipped_explicit` 记 `kind=deferred` 与中文提示「这条计划已有更晚的完成记录，留在草稿待核实」。不授予取代（不写边、不动旧事实 valid/invalid、不改 `current_decision`、不写 `supersedes_id`）。不同对象、历史回顾、无完成证据的普通计划照常写入；锚点直达、candidate / 笔记、`supersede()`、#142 主体证据与 defer 闸门不变。新增 `tests/test_issue141_plan_lifecycle.py` 37 例；宿主全量 644 过 / 4 跳 / 2 已知幽灵（607 + 37）。#141 关闭。
 
+### 修复：召回精确度——名称直达大小写 / 展示名唯一词、泛词证据收紧（#156，PR #159）
+- `baize/intelligence/recall_router.py`：`_name_matches` 改 casefold 比较（`Mihomo内核更新了？` → `LIVING_STATE_DIRECT` → `proj:mihomo`）；展示名英文/数字词（≥3 位、非通用）在全部现役卡名字里唯一时视同名称命中（`没有违反codex的使用规则吧` → `proj:pirten_codex`）；反向子串匹配仅限 CJK 片段。
+- 收紧 `DECISION_TEXT_MATCH`：通用词表补动作词与技术缩写；`_fact_evidence` 只靠两个不重叠 2-gram 时要求在同一条 fact 中连成 4 字短语。抽检 3 条泛词误配（额度开工→baize_cortex、软路由→hermes、路由组→mihomo）全部消除。
+- 新增 `tests/test_issue156_recall_precision.py` 20 例；宿主全量 664 过 / 4 跳 / 2 已知幽灵（644 + 20）。
+
 ## 2027-01-01
 
 ### 新增：无锚点显式事实暂缓闸门（CORTEX_UNANCHORED_EXPLICIT）
