@@ -325,10 +325,10 @@ class _FactConflictGuard:
     时间更晚本身不构成证据。
     """
 
-    def __init__(self, snap: "_Snapshot"):
+    def __init__(self, states: List[Dict[str, Any]]):
         self.names: Dict[str, List[str]] = {}
         self.facts: Dict[str, List[Dict[str, Any]]] = {}
-        for state in snap.routable:
+        for state in states:
             entity_id = state["entity_id"]
             aliases = state["metadata"].get("aliases", [])
             self.names[entity_id] = [
@@ -605,7 +605,7 @@ class DreamConsolidator:
             log for log in phase_logs
             if log["phase_hint"] not in (EXPLICIT_HINT, CANDIDATE_HINT) and not log.get("expired_at")
         ], snap, routing=routing, skipped_source_scope=skipped_source_scope)
-        conflict_guard = _FactConflictGuard(snap)
+        conflict_guard = _FactConflictGuard(snap.routable)
         skipped = self._merge_explicit(
             plans, explicit_logs, snap, routing, skipped_source_scope=skipped_source_scope,
             conflict_guard=conflict_guard,
@@ -926,7 +926,7 @@ class DreamConsolidator:
         conflict_guard: Optional[_FactConflictGuard] = None,
     ) -> List[Dict[str, Any]]:
         skipped: List[Dict[str, Any]] = []
-        guard = conflict_guard or _FactConflictGuard(snap)
+        guard = conflict_guard or _FactConflictGuard(snap.routable)
         by_entity = {plan["entity_id"]: plan for plan in plans}
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
@@ -1070,7 +1070,7 @@ class DreamConsolidator:
         report: Dict[str, Any] = {"verified": 0, "rejected": [], "skipped": []}
         if not logs:
             return report
-        guard = conflict_guard or _FactConflictGuard(snap)
+        guard = conflict_guard or _FactConflictGuard(snap.routable)
         eligible_logs = []
         for log in logs:
             scope_reason = _source_scope_skip_reason(log)
