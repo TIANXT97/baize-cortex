@@ -2,6 +2,19 @@
 
 按合并时间倒序记录。每个功能 PR 合并后，补一个 `docs/*` 分支同步本文件、`README.md` 与 `docs/ARCHITECTURE.md`，同样走 PR 合并。
 
+## 2027-01-02
+
+### 修复：外部评审阻断与应修收尾（#145 #147 #146 #149）
+- **#145（PR #151）**：`POST /v1/cortex/add` 的 DM 合法锚点即时写卡前复用夜间 `_FactConflictGuard` 做同属性冲突判定；无合法 `supersedes_id` 的异值不再即时写进现役卡（返回 `route_status=attribute_conflict`，留草稿）。`_FactConflictGuard` 改收状态列表，判定规则不变。
+- **#147（PR #152）**：来源判定统一到 `visibility.source_scope_skip_reason`；`supersede()` 与 `_merge_explicit` 的 `superseded_ids` 用同一把尺——只有 dm 对 dm 的更正能让旧记录过期 / 被取代；群聊、未知来源及仅有关联列的历史数据不再抑制合法私聊旧行；写入侧不符合规则 422 并整笔回滚。
+- **#146（PR #153）**：更正生命周期闭环——待核更正存在时，DM 召回的 `metadata.facts[]` 给仍现役的旧值加 `disputed: true`（只改响应不落卡）；旧事实归档后仍可按旧 ID 更正（核验旧事实仍在目标卡现役 facts + 来源可信：新增 `archived_fact_sources` 表，在归档清退同事务记录来源；同卡、同 agent、双方 dm），查不到可信来源仍 422；幂等重放校验 scope / supersedes_id 一致。
+- **#149（PR #154）**：测试隔离——`CORTEX_UNANCHORED_EXPLICIT` 补进 #130 / #95 / #103 共享夹具（`ENV_NAMES` / `AMBIENT_ENV`），外部设为 `defer` 时默认路由旧用例不再随环境误报。生产代码零改动。
+
+### 文档：评审应修 #148 / #150
+- `docs/ARCHITECTURE.md`：无锚 / 保留锚闸门的 `skipped_explicit[].kind` 更正为 `unrouted`（`deferred` 用于冲突 / 无法解析 / 仅 `log` 记建议等）；分拣统计以 `routing.summary.pending_reasons` 与逐行 `reason` 为准。
+- `docs/ARCHITECTURE.md`：重写 §3.2 的 `scope` 段与 §7 插件边界，对齐 Issue #108 现实现——只有显式 `dm` 召回项目记忆，缺省 / 空值 / 未知 / 群聊一律 `NO_MATCH`（不再返回 `withheld_entity_ids`）；MCP 读取入口受范围控制；管理 / 运维端点只有鉴权。旧「缺省走全量 / 群聊可读 `group_ok` 项目卡」述法标注作废。
+- `tests/test_explicit_anchor_gate.py` 补断言：两类暂缓的 `skipped_explicit[].kind` 均为 `unrouted`（中文提示与 `anchor=reserved_anchor` 分别核对）。
+
 ## 2027-01-01
 
 ### 新增：无锚点显式事实暂缓闸门（CORTEX_UNANCHORED_EXPLICIT）

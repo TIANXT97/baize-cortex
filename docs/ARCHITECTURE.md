@@ -51,7 +51,7 @@
 - **特性**：一项目一文档，硬上限限制在 20~30 个核心工程实体；
 - **查询复杂度**：$O(1)$ 主键直连，直接旁路所有图检索与向量比对；
 - **展示名保护**：`display_name == entity_id` 视为“黑户”，慢波合成或 `POST /v1/admin/backfill-display-names` 可将其转正为自然语言名称；已有的良好名称不会被覆盖；
-- **可见性（Issue #72）**：`metadata.visibility == "group_ok"` 才表示该卡可以出现在群聊召回里，缺省即私人，无需迁移。`LivingStateManager.set_visibility` 只改该键，不动版本、定案与 `updated_at`；管理入口为 `POST /v1/admin/living-state/visibility`（见 §8.1）。夜间整理与 `update_decision` 合并 metadata 时保留该键，`seed_initial_assets` 重新写入时同样保留已有的值。群聊视图不返回卡片 `facts` 与墓碑（见 §3.2 末尾）；
+- **可见性（Issue #72；Issue #108 收紧）**：`metadata.visibility` 只作历史标记与兼容字段（缺省即私人），**不再**授权群聊召回项目卡——项目记忆仅对显式 DM 召回（见 §3.2）。`LivingStateManager.set_visibility` 只改该键，不动版本、定案与 `updated_at`；管理入口为 `POST /v1/admin/living-state/visibility`（见 §8.1）。夜间整理与 `update_decision` 合并 metadata 时保留该键，`seed_initial_assets` 重新写入时同样保留已有的值。非 DM 范围不返回卡片 `facts`、墓碑或其它项目内容（见 §3.2）；
 - **自动墓碑（Issue #78）**：`LivingStateManager.update_decision` 在新定案替换旧定案时给旧定案留一条墓碑，记在 `tombstones_json`。字段：`plan`（被取代的方案文本）、`killed_reason`、`version`（被替换的版本号）、`superseded_by`（新定案的前 200 字）、`at`（UTC，`YYYY-MM-DD HH:MM:SS`）、`source`（改动来源）、`source_log_ids`（仅夜间整理会带，折叠的草稿行 id，最多 20 个）。显式传入 `superseded_plan` 时按它留一条（`killed_reason` 缺省为「推翻更新」）；自动留的那一条 `killed_reason` 固定为「被新定案取代」，只在旧定案与新定案不同（规范化空白后）、且没有被显式墓碑覆盖时才留。「覆盖」指显式墓碑的文本与旧定案相等，或一方包含另一方且较短的至少 2 个字（`tombstone_covers`）。新建卡、旧定案为空、仅空白差异、定案没变（只改 facts / 别名 / 展示名）都不留；旧格式的墓碑（没有 `superseded_by` / `at` / `source` / `source_log_ids`）照常加载；
 - **追加定案与墓碑修正（Issue #97 第 2 阶段）**：`update_decision(mode="replace")` 是默认模式，旧客户端行为不变；`mode="append"` 以空行分隔追加内容，照常递增版本并保存旧卡历史，但绕过显式与自动墓碑。HTTP `POST /v1/living-state/decision` 与 MCP `baize_update_decision` 暴露同一模式。管理端点 `POST /v1/admin/living-state/tombstones`（鉴权，默认 `dry_run=true`）按 0 起始索引或墓碑 `plan` 精确匹配单条执行删除/编辑；内容匹配不唯一返回 `422`。实际变更前先快照历史（`admin:tombstone`），递增卡片版本，仅改墓碑列表；定案、metadata 与图谱不变。生产清理按 `docs/ISSUE97_STAGE2_OPERATIONS.md` 先预览，须负责人另行确认后执行；本阶段不直接改生产数据；
 - **墓碑与 `decided_as` 的关系**：两者各自独立。墓碑在卡片里记录文本和原因；`decided_as` 边在图谱里记录哪个方案节点是现行方案及其时态。夜间整理（以及回滚）为现行定案建方案节点（`plan_node_id`，即 `sha1(实体|定案文本)` 的前 12 位，该哈希口径不可改，否则已有的边会失联）并连 `decided_as` 边，同时把指向旧方案的现役边置为失效。通过 `POST /v1/living-state/decision` 或 MCP 直接改定案时只写卡片（留墓碑、存历史），不写图谱；
@@ -151,7 +151,7 @@ SQLite 通过 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS scratchpad_routing` �
 
 - **判定位置**：开头锚点解析之后、名称匹配与模型选卡之前。`leading_anchor_name` 为空（无锚点）→ 返回 `anchor_missing`；使用保留锚 `proj:general_decisions` → 返回 `anchor_reserved`（`anchor` 标 `reserved_anchor`）。两者 `target=None`，不调选卡模型、不消耗预算、不写 `scratchpad_routing` 进度，也不按名称或模型猜测目标。
 - **不变部分**：合法开头锚点直达、`anchor_unknown` / `anchor_ambiguous`、来源隔离（`source_scope_group` / `source_scope_unknown`）与已过期 / 同批 `supersedes_id` 的 `superseded`、探索 / 疑问句 `exploratory` 的原有先后判断均不变；candidate 核实路径（`require_system2=False`）不经过这道闸门。
-- **报告与留存**：`routing.items[].decision='pending'`，`reason` 为 `anchor_missing` 或 `anchor_reserved`，计入 `routing.summary.pending_reasons`；`skipped_explicit` 记 `kind='deferred'` 与带 `proj:` 的中文提示。草稿不写卡、不归档、不清退，仍以未固化事实被召回；`log`、`apply`、`dry_run` 同样只报告。
+- **报告与留存**：`routing.items[].decision='pending'`，`reason` 为 `anchor_missing` 或 `anchor_reserved`，计入 `routing.summary.pending_reasons`；`skipped_explicit` 记 `kind='unrouted'` 与带 `proj:` 的中文提示（`kind='deferred'` 是另一类：属性冲突、无法解析或仅 `log` 记建议等；缺锚 / 保留锚没有合法目标，归 `unrouted`）。分拣统计请用 `routing.summary.pending_reasons` 或逐行看 `routing.items[].reason`，不要按 `skipped_explicit[].kind == 'deferred'` 筛选。草稿不写卡、不归档、不清退，仍以未固化事实被召回；`log`、`apply`、`dry_run` 同样只报告。
 
 #### 同属性冲突、明确取代与可变状态暂缓（Issue #130 第三阶段 PR #136；Issue #138 PR #139）
 
@@ -240,15 +240,17 @@ SQLite 通过 `schema.sql` 的 `CREATE TABLE IF NOT EXISTS scratchpad_routing` �
 
 **方案节点追溯（Issue #84）**：夜间整理为每个定案建一个方案节点（标签就是定案文本）并给卡片连一条 `decided_as` 边，旧方案被取代后这条边失效。问题里带方案原话（旧方案或现行方案）时，召回会用节点标签选出 PPR 种子，但方案节点不是活体卡，PPR 又只在现役子图上跑，此前解析不出卡片，还因为 PPR 分支直接返回而挡住后面所有兜底层，结果为空。现在：PPR 解析出现役卡就按原样返回；否则 `_plan_trace` 只认 `decided_as` 关系、只返回 `ACTIVE` 的卡，作废节点自己的内容从不当作现行结论返回；仍然什么都没有，就走 `_fallback_chain`（文本命中、显式事实、candidate、最近对话、`NO_MATCH`），顺序与内容与原来一致。
 
-**会话范围 `scope`（Issue #72）**：`recall(query, top_k, agent_id, scope=None)` 在上表流程之前先按范围分流。
+**会话范围 `scope`（Issue #72；Issue #108 收紧为仅显式 DM）**：`recall(query, top_k, agent_id, scope=None)` 先经 `normalize_scope` 归一：只有显式 `dm`（忽略大小写与首尾空白）放行；缺失、`None`、空串、`group`、`forum` 及任何未知值一律按群聊处理。
 
 | `scope` | 行为 |
 |---|---|
-| 缺省（`None`） | 旧客户端，走上表全量流程，响应不带 `scope`，行为不变 |
-| `dm` | 走上表全量流程，响应回显 `scope: "dm"` |
-| 其他任何值（`group`、`forum`、空串、未知值） | 走群聊视图，响应回显 `scope: "group"` 与 `withheld_entity_ids` |
+| `dm`（显式） | 走上表全量流程，响应回显 `scope: "dm"` |
+| 缺省 / `None` / 空串 / `group` / `forum` / 未知值 | 不读取项目卡、草稿或图谱，固定返回 `{"scope": "group", "strategy": "NO_MATCH", "confidence": 0.0, "living_states": []}` |
 
-群聊视图的规则：只在 `visibility == "group_ok"` 的活体卡上做名称、别名、PPR 与文本匹配，返回的卡片只保留白名单字段（`entity_id`、`display_name`、`version`、`status`、`current_decision`、`updated_at`，`metadata` 只留 `aliases` 与 `visibility`）。草稿流各层（`SCRATCHPAD_EXPLICIT_FALLBACK`、`CANDIDATE_UNVERIFIED`、`RECENT_TURNS_CONTEXT`、`provisional_facts`）、卡片 `facts` 与墓碑、PPR 的 `ranking` 与 `seed_nodes` 一律不返回：它们由夜间整理或草稿流从任意会话（含私聊）汇入，无法证明对群聊安全。命中了私人卡但被拦下时，把这些 `entity_id` 放进 `withheld_entity_ids`（只含 id，不含内容）并写 WARNING 日志（logger `baize.recall`）。`withheld_entity_ids` 只用于运维与客户端日志，不会注入对话。 方案节点追溯（Issue #84）在群聊视图里同样先过这一闸：顺着 `decided_as` 追溯到的卡只有 `group_ok` 才返回（`strategy: PLAN_NODE_TRACE`，白名单字段，不带显式事实与 `seed_nodes`）；追溯到的私人卡只把 `entity_id` 记入 `withheld_entity_ids` 并写 WARNING 日志，不返回任何内容；一张可见卡都追溯不到时，按群聊视图原有的文本命中规则继续。
+非 DM 范围的边界（Issue #108）：项目记忆仅对显式 DM 召回；历史 `metadata.visibility=group_ok` 标签不再授权群聊召回，不返回项目定案、`facts`、`aliases`、实体名或图谱节点，响应也不再带旧版的 `withheld_entity_ids`。群聊侧唯一的记忆注入来自常驻层的通用 `resident_rules`（`GET /v1/resident`，缺省按群聊只回 `group_ok` 规则）。方案节点追溯（Issue #84）只在显式 DM 下运行。旧版「缺省走全量 / 群聊可读 `group_ok` 项目卡」的描述已作废（Issue #108）。
+
+**MCP 入口同样受范围控制**：`baize_recall` 走同一 router 判定；`get_living_state`、`list_active_states`、`recall_ppr` 等读取方法要求 `normalize_scope(scope) == dm`，否则返回 `None` / 空列表（`baize/server/mcp_server.py`）。`GET /v1/living-states`、`/v1/living-state/{id}` 等管理 / 运维端点只有鉴权、不带 `scope` 参数，不在会话召回路径上。
+
 
 **为什么需要 RECENT_TURNS_CONTEXT 层（Issue #37）**：网关插件 `sync_turn` 每轮都写 Layer 0，但 `phase_hint` 只在 PhaseDetector 判 `decision_approved` 时才非空，而第 4 层与固化器都只认 `phase_hint IS NOT NULL`，于是普通对话永久「只写不读」：新会话开场拿不到上一轮的任务上下文，只能回翻原始会话库。第 5 层绕开 `phase_hint` 语义，按 `role` + 时间窗 + token 命中取行，只服务跨会话短期连续性，因此窗口短（72h）、条数少（≤3）、文本裁剪（400 字符）、置信度低（0.35），不会与权威记忆争夺排序。**否决的替代方案**：给普通轮次写 `phase_hint='turn'`——`phase_hint IS NOT NULL` 是固化器入队条件（`export_pending_phase_logs`），会把闲聊灌进 `living_states`。
 
@@ -405,12 +407,12 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 - **群聊安全闸门（Fail-closed，Issue #72 重写）**：旧闸靠 `session_id` 字符串判断（含 `:group:` 或以 `oc_` 开头），而网关实际传入的 session_id 形如 `YYYYMMDD_HHMMSS_xxxxxxxx`，闸从未触发，已删除。新规则：
   - **只认显式 `chat_type`**：Hermes 在 `initialize(session_id, **kwargs)` 里传入 `chat_type`（飞书适配器规范成 `dm` / `group` / `forum`）。插件按 `session_id` 在 `SessionScopes` 里登记，同一个 provider 实例服务多个会话也不会串。只有 `dm` / `p2p` / `private` / `direct` 算私聊；`group`、`forum`、空值、缺失、未知值、session_id 查不到映射，一律按群聊。
   - **会话切换**：`on_session_switch` 不带 `chat_type`。仅当切换原因是 `compression` 或 `new_session` 且新会话尚未登记时，才继承父会话的 chat_type；`resume` 等可能换到别的聊天，不继承，按群聊处理。显式传入的值优先于继承。
-  - **过滤在服务端**：`CortexClient.recall_scoped` 把 `scope`（`dm` 或 `group`）随 `/v1/recall` 请求发出，群聊只接受服务端回显 `scope=group` 的响应；没有回显（旧服务端）就什么都不注入，并写 `memory gate CLOSED` 日志。收到回显后客户端再按白名单过滤一遍：丢弃草稿类条目与非 `group_ok` 的卡，去掉 `facts`。
+  - **入口即拒绝（Issue #108）**：`CortexClient.recall_scoped` 先用 `scope_from_chat_type` 判定会话范围；非显式私聊（群聊、未登记、未知 `chat_type`）不请求 `/v1/recall`，直接返回空并写 `memory gate scope=group` 日志。群聊侧唯一的记忆注入是 `resident_block`（只接受服务端回显 `scope=group` 且 `group_ok` 的通用规则，客户端再本地安全校验一遍）。服务端另外对 `/v1/recall` 的 `scope` 再归一一次，只有显式 `dm` 才走项目记忆流程（见 §3.2）。
   - **拦截日志**：每次群聊召回写一行，含 `chat_type` 原值、放行的群可见卡数量、被拦条目数与 `entity_id`，不写卡片内容。
   - **默认状态**：所有卡缺省为私人，群聊默认什么都不注入，标记哪些卡群可见是运维决策（见 §8.1 可见性端点）。
   - **线上插件**：`plugins/cortex/__init__.py` 不在本仓库，`prefetch` 里的判断与过滤已全部委托 `CortexClient.recall_scoped`，插件只负责在 `initialize` / `on_session_switch` 登记 `chat_type`。
   - **部署顺序**：先部署仓库并重启服务端，再部署线上插件。新插件依赖 `SessionScopes`，反序会 import 失败；仓库先上而服务端未重启时群聊 fail-closed、私聊不变。
-  - **未覆盖**：MCP `baize_recall` 与 `GET /v1/living-states*` 没有 scope 控制；群聊 `sync_turn` 写入草稿流、再被批量判研或夜间整理固化的反向路径另行评估。
+  - **边界与未覆盖**：MCP 读取入口已受范围控制（`baize_recall` 走同一 router，其余读取方法要求 `scope=dm`，见 §3.2）；只有管理 / 运维端点（`GET /v1/living-states*`、`/v1/living-state/{id}` 等）依赖鉴权、不带 `scope` 参数，不面向会话注入。群聊 `sync_turn` 写入草稿流、再被批量判研或夜间整理固化的反向路径另行评估。
 
 ### 7.7 部署与归属
 
@@ -434,7 +436,7 @@ Hermes 内置 `memory` 工具写入 `MEMORY.md` 有 2200 字符上限，超限�
 | `/v1/graph/node` · `/v1/graph/edge` · `/v1/graph/invalidate` | POST | 图谱节点、边与失效 |
 | `/v1/graph/active-subgraph` | GET | 现役有效子图 |
 | `/v1/recall/ppr` | POST | PPR 能量扩散 |
-| `/v1/recall` | POST | 统一认知召回；可选入参 `scope`（Issue #72）：缺省为旧客户端行为，`dm` 全量并回显，其余走群聊视图并回显 `scope: "group"` 与 `withheld_entity_ids`，详见 §3.2 |
+| `/v1/recall` | POST | 统一认知召回；可选入参 `scope`（Issue #72，Issue #108 收紧）：只有显式 `dm` 走全量并回显 `scope: "dm"`；缺省 / 空值 / 未知 / 群聊一律返回 `scope: "group"` 的 `NO_MATCH` 空结果，详见 §3.2 |
 | `/v1/sleep/consolidate` | POST | 触发慢波合成；入参 `target_date`、`dry_run`（默认 `false`）。三段式，调模型期间不持全局锁（Issue #87）；真实整理走非阻塞互斥，重复触发立即返回 `status: "busy"`（HTTP 200）；`dry_run` 真跑分析与回写后整体回滚，返回 `would_archive_logs`、`would_update_states`、`changes`，不写库、不写冷归档、不占互斥；详见 §2.4 |
 | `/v1/admin/backfill-display-names` | POST | 黑户展示名转正，默认 `dry_run` |
 | `/v1/admin/purge-scratchpad` | POST | 草稿清洗，默认 `dry_run`；未传 `before_date` 时默认 30 天窗口；先归档再删除，过滤参数 `before_id`、`role`、`before_date`（`YYYY-MM-DD HH:MM:SS`）为 AND 关系；只豁免 DM 来源 phase/pending 行，group/未知来源到期可清；响应按来源汇总匹配数 |
