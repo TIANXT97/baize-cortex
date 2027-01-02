@@ -18,7 +18,7 @@ import time
 from collections import defaultdict
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, NamedTuple, Optional, Set, Tuple
+from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from baize.core.fact_conflicts import claims_conflict, claims_from_fact, is_mutable_state
 from baize.core.fact_router import (
@@ -28,6 +28,7 @@ from baize.core.fact_router import (
 )
 from baize.core.living_state import LivingStateManager
 from baize.core.memory_migrator import current_mode, summarize_day
+from baize.core.plan_lifecycle import plan_completed_later
 from baize.core.resident_compactor import compact_resident
 from baize.core.scratchpad import (
     CANDIDATE_DECISION, CANDIDATE_FACT, CANDIDATE_HINT, DEFAULT_PURGE_RETENTION_DAYS, EXPLICIT_HINT,
@@ -53,6 +54,12 @@ _CONFLICT_REASON = "attribute_conflict"
 _CONFLICT_SKIP_REASON = "同一张卡同一属性取值冲突,缺少明确取代证据,暂缓固化"
 _UNPARSED_REASON = "attribute_unparsed"
 _UNPARSED_SKIP_REASON = "可变状态无法解析属性,保守暂缓固化"
+_PLAN_COMPLETED_REASON = "plan_completed_later"
+_EXPLICIT_GUARD_MESSAGES = {
+    _CONFLICT_REASON: _CONFLICT_SKIP_REASON,
+    _UNPARSED_REASON: _UNPARSED_SKIP_REASON,
+    _PLAN_COMPLETED_REASON: "这条计划已有更晚的完成记录，留在草稿待核实",
+}
 _BACKLOG_WARNING = 20
 _PREVIEW_MAX = 80
 _ROUTE_MODEL_MAX_PER_RUN = 10
@@ -1011,7 +1018,19 @@ class DreamConsolidator:
             })
 
         # Model calls stay in fair queue order; same-batch acceptance follows source order.
-        for entry in sorted(guarded, key=lambda item: _fact_order(item["log"])):
+        guarded.sort(key=lambda item: _fact_order(item["log"]))
+
+        def later_texts(entity_id: str, created_at: str, position: int) -> Iterator[object]:
+            # 卡内旧事实只认严格更晚的时间。同批才用 _fact_order 的 id 打破同秒平局。
+            for existing in guard.facts.get(entity_id, []):
+                stamp = existing.get("created_at")
+                if isinstance(stamp, str) and stamp > created_at and _age_days(stamp) is not None:
+                    yield existing.get("text")
+            for later in guarded[position + 1:]:
+                if later["route"]["target"] == entity_id:
+                    yield later["fact"]["text"]
+
+        for position, entry in enumerate(guarded):
             log = entry["log"]
             route = entry["route"]
             fact = entry["fact"]
@@ -1022,10 +1041,14 @@ class DreamConsolidator:
             guard_reason = guard.check(
                 route["target"], fact, conservative_unparsed=route["via"] != "anchor",
             )
+            if not guard_reason and route["via"] == "model" and plan_completed_later(
+                fact["text"], guard.names_for(route["target"]),
+                later_texts(route["target"], fact["created_at"], position),
+            ):
+                guard_reason = _PLAN_COMPLETED_REASON
             if guard_reason:
                 detail = detail_for(route, attempted, next_retry_at)
-                skip_reason = _CONFLICT_SKIP_REASON if guard_reason == _CONFLICT_REASON else _UNPARSED_SKIP_REASON
-                skipped.append({"id": log["id"], "kind": "deferred", "reason": skip_reason})
+                skipped.append({"id": log["id"], "kind": "deferred", "reason": _EXPLICIT_GUARD_MESSAGES[guard_reason]})
                 routing.add(
                     log, "explicit", "pending", target=route["target"], via=route["via"],
                     reason=guard_reason, **detail,
