@@ -1611,6 +1611,17 @@ class DreamConsolidator:
                 updated.append(entity_id)
 
             if not dry_run:
+                # 来源与实际写卡、清退草稿同事务，待核或被拒的记录不建索引。
+                self.conn.executemany(
+                    """
+                    INSERT INTO archived_fact_sources
+                        (log_id, entity_id, agent_id, source_scope, supersedes_id, idempotency_key)
+                    SELECT id, ?, COALESCE(agent_id, 'default'), source_scope, supersedes_id,
+                           CASE WHEN supersedes_id IS NOT NULL THEN idempotency_key END
+                    FROM scratchpad_log WHERE id = ?
+                    """,
+                    ((plan["entity_id"], fact["id"]) for plan in plans for fact in plan.get("facts", [])),
+                )
                 folded_ids = [log["id"] for plan in plans for log in plan["logs"]]
                 folded_ids += [log["id"] for log in (rejected_logs or [])]
                 for start in range(0, len(folded_ids), _DELETE_CHUNK):

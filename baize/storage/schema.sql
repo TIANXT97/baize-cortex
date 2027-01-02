@@ -31,6 +31,18 @@ CREATE TABLE IF NOT EXISTS scratchpad_routing (
     next_retry_at TEXT NOT NULL
 );
 
+-- 草稿清退后保留上卡事实的来源及更正关系。卡片 metadata 可编辑，不作为来源凭证。
+CREATE TABLE IF NOT EXISTS archived_fact_sources (
+    log_id INTEGER PRIMARY KEY,
+    entity_id TEXT NOT NULL,
+    agent_id TEXT NOT NULL,
+    source_scope TEXT NOT NULL,
+    supersedes_id INTEGER,
+    idempotency_key TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_archived_correction_key ON archived_fact_sources(idempotency_key)
+    WHERE supersedes_id IS NOT NULL;
+
 -- ============================================================================
 -- Layer 1: 项目活体状态卡 (Living State Vault)
 -- 系统最高优先级现役权威真理，一项目一卡，硬上限 20~30 个实体

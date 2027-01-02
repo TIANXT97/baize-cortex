@@ -8,7 +8,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from baize.core.living_state import LivingStateManager
-from baize.core.scratchpad import TIMESTAMP_FORMAT, ScratchpadManager
+from baize.core.scratchpad import EXPLICIT_HINT, TIMESTAMP_FORMAT, ScratchpadManager
 from baize.core.temporal_graph import BiTemporalGraphManager
 from baize.core.visibility import SCOPE_DM, SCOPE_GROUP, normalize_scope
 from baize.intelligence.ppr_engine import PPREngine
@@ -193,8 +193,35 @@ class CognitiveRecallRouter:
         if scope == SCOPE_GROUP:
             return {"scope": SCOPE_GROUP, "strategy": "NO_MATCH", "confidence": 0.0, "living_states": []}
         result = self._recall_all(query, top_k, agent_id)
+        self._mark_disputed_facts(result["living_states"], agent_id)
         result["scope"] = SCOPE_DM
         return result
+
+    def _mark_disputed_facts(self, states: List[Dict[str, Any]], agent_id: Optional[str]) -> None:
+        # state / resolved_state 与 living_states 共用本次读取的 metadata，标记不写回卡片。
+        facts = []
+        for state in states:
+            current = state["metadata"].get("facts")
+            if isinstance(current, list):
+                facts.extend(f for f in current if isinstance(f, dict) and type(f.get("id")) is int)
+        if not facts:
+            return
+        disputed = {row[0] for row in self.conn.execute(
+            """
+            SELECT correction.supersedes_id
+            FROM scratchpad_log AS correction
+            JOIN scratchpad_log AS old ON old.id = correction.supersedes_id
+            WHERE correction.phase_hint = ? AND correction.expired_at IS NULL
+              AND correction.supersedes_id IS NOT NULL
+              AND correction.source_scope = 'dm' AND old.source_scope = 'dm'
+              AND COALESCE(correction.agent_id, 'default') = COALESCE(old.agent_id, 'default')
+              AND (? IS NULL OR COALESCE(correction.agent_id, 'default') = ?)
+            """,
+            (EXPLICIT_HINT, agent_id, agent_id),
+        )}
+        for fact in facts:
+            if fact["id"] in disputed:
+                fact["disputed"] = True
 
     def _recall_all(self, query: str, top_k: int, agent_id: Optional[str]) -> Dict[str, Any]:
         top_k = max(1, int(top_k))
