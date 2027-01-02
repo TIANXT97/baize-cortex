@@ -30,6 +30,7 @@ def test_defer_skips_name_and_model_even_in_apply_and_leaves_drafts_recallable()
                 assert fixture._item(report, middle)["stale"] is True
                 assert {entry["id"] for entry in report["skipped_explicit"]} == {named, middle}
                 assert all("proj:" in entry["reason"] for entry in report["skipped_explicit"])
+                assert all(entry["kind"] == "unrouted" for entry in report["skipped_explicit"])
                 assert list(conn.iterdump()) == before and not os.path.exists(worker.archive_dir)
             result = CognitiveRecallRouter(conn).recall("北斗七号", scope="dm")
             assert result["provisional"] and result["source_log_ids"] == [middle]
@@ -49,6 +50,8 @@ def test_reserved_prefix_is_distinct_and_cannot_fall_through_to_another_card():
             fixture._assert_pending(conn, living, report, row, "anchor_reserved")
             assert fixture._item(report, row)["anchor"] == "reserved_anchor"
         assert llm.calls == [] and living.get_state("proj:general_decisions") is None
+        assert {entry["id"] for entry in report["skipped_explicit"]} == set(ids)
+        assert all(entry["kind"] == "unrouted" and "proj:" in entry["reason"] for entry in report["skipped_explicit"])
         assert report["routing"]["card_suggestions"] == []
 
 
