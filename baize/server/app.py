@@ -15,7 +15,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, StrictInt
 
-from baize.core.consolidator import DreamConsolidator, RelocateError, _anchor_names, _merge_facts
+from baize.core.consolidator import DreamConsolidator, RelocateError, _anchor_names, _FactConflictGuard, _merge_facts
 from baize.core.card_directory import build_directory
 from baize.core.fact_router import anchor_map_of, leading_anchor_name, resolve_anchor
 from baize.client.plugin import MIRROR_ORIGIN, WRITE_FAILED_ORIGIN
@@ -70,16 +70,21 @@ def _graph_time() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _explicit_anchor_route(living: LivingStateManager, content: str, scope: Optional[str] = None):
+def _explicit_anchor_route(living: LivingStateManager, fact: Dict[str, Any], scope: Optional[str] = None):
     """Resolve only DM anchors; other or unknown sources remain queued."""
     if scope != SCOPE_DM:
         return ("source_scope_group" if scope == SCOPE_GROUP else "source_scope_unknown"), None
-    states = living.list_active_states()
-    anchor_map = anchor_map_of((state["entity_id"], _anchor_names(state)) for state in states)
-    name = leading_anchor_name(content)
+    states = {state["entity_id"]: state for state in living.list_active_states()}
+    anchor_map = anchor_map_of((entity_id, _anchor_names(state)) for entity_id, state in states.items())
+    name = leading_anchor_name(fact["text"])
     if name is None:
         return "no_anchor", None
     status, entity_id = resolve_anchor(name, anchor_map)
+    if entity_id is not None:
+        guard = _FactConflictGuard([states[entity_id]])
+        reason = guard.check(entity_id, fact, conservative_unparsed=False)
+        if reason:
+            return reason, None
     return status, entity_id
 
 
@@ -398,7 +403,9 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 stored = f"{anchor} {raw_content}" if anchor else raw_content
             existing = app.state.scratchpad.find_by_idempotency_key(key)
             if existing:
-                route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
+                route_status, route_target = _explicit_anchor_route(
+                    app.state.living, {"id": existing[0], "text": stored}, body.scope,
+                )
                 touch_after_add(body.origin)
                 return {
                     **deduplicated(existing, agent_id),
@@ -414,7 +421,9 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     (reason, raw_content, stored),
                 ).fetchone()
                 if same:
-                    route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
+                    route_status, route_target = _explicit_anchor_route(
+                        app.state.living, {"id": same[0], "text": stored}, body.scope,
+                    )
                     touch_after_add(body.origin)
                     return {
                         **deduplicated(same, agent_id),
@@ -428,19 +437,15 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                     body.session_id, stored, body.category, reason, key, agent_id,
                     commit=False, source_scope=body.scope,
                 )
-                route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
+                fact = {"id": new_id, "text": stored, "category": body.category, "reason": reason}
+                if body.supersedes_id is not None:
+                    fact["supersedes_id"] = body.supersedes_id
+                route_status, route_target = _explicit_anchor_route(app.state.living, fact, body.scope)
                 if route_target is not None:
                     current = app.state.living.get_state(route_target)
-                    created_at = conn.execute(
+                    fact["created_at"] = conn.execute(
                         "SELECT created_at FROM scratchpad_log WHERE id = ?", (new_id,)
                     ).fetchone()[0]
-                    fact = {
-                        "id": new_id,
-                        "text": stored,
-                        "category": body.category,
-                        "reason": reason,
-                        "created_at": created_at,
-                    }
                     facts = _merge_facts(current, [fact])
                     app.state.living.update_decision(
                         route_target,
@@ -467,7 +472,9 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 conn.rollback()
                 existing = app.state.scratchpad.find_by_idempotency_key(key)
                 if existing:
-                    route_status, route_target = _explicit_anchor_route(app.state.living, stored, body.scope)
+                    route_status, route_target = _explicit_anchor_route(
+                        app.state.living, {"id": existing[0], "text": stored}, body.scope,
+                    )
                     return {
                         **deduplicated(existing, agent_id),
                         "idempotency_key": key,
