@@ -15,6 +15,9 @@
 - `docs/ARCHITECTURE.md`：重写 §3.2 的 `scope` 段与 §7 插件边界，对齐 Issue #108 现实现——只有显式 `dm` 召回项目记忆，缺省 / 空值 / 未知 / 群聊一律 `NO_MATCH`（不再返回 `withheld_entity_ids`）；MCP 读取入口受范围控制；管理 / 运维端点只有鉴权。旧「缺省走全量 / 群聊可读 `group_ok` 项目卡」述法标注作废。
 - `tests/test_explicit_anchor_gate.py` 补断言：两类暂缓的 `skipped_explicit[].kind` 均为 `unrouted`（中文提示与 `anchor=reserved_anchor` 分别核对）。
 
+### 修复：#141 第二项——旧计划已有更晚的完成记录时暂缓（PR #157）
+- 新增 `baize/core/plan_lifecycle.py::plan_completed_later`（确定性词法，不调模型、不加表/列）：无锚点显式事实经模型归卡（`via=model`）写入前，若本条是当前待办 / 计划且同卡已有严格更晚（或同批按 `_fact_order` 靠后）的同对象完成证据，则留草稿、`routing` 记 `pending` + `reason=plan_completed_later`，`skipped_explicit` 记 `kind=deferred` 与中文提示「这条计划已有更晚的完成记录，留在草稿待核实」。不授予取代（不写边、不动旧事实 valid/invalid、不改 `current_decision`、不写 `supersedes_id`）。不同对象、历史回顾、无完成证据的普通计划照常写入；锚点直达、candidate / 笔记、`supersede()`、#142 主体证据与 defer 闸门不变。新增 `tests/test_issue141_plan_lifecycle.py` 37 例；宿主全量 644 过 / 4 跳 / 2 已知幽灵（607 + 37）。#141 关闭。
+
 ## 2027-01-01
 
 ### 新增：无锚点显式事实暂缓闸门（CORTEX_UNANCHORED_EXPLICIT）
