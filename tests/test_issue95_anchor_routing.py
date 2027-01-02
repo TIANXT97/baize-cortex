@@ -32,7 +32,10 @@ GENERAL = "proj:general_decisions"
 MODES = ("log", "apply")
 
 
-AMBIENT_ENV = (ROUTING_ENV, "CORTEX_LLM_URL", "CORTEX_LLM_KEY", "CORTEX_REASONING_MODEL", "CORTEX_BATCH_JUDGE")
+AMBIENT_ENV = (
+    ROUTING_ENV, "CORTEX_UNANCHORED_EXPLICIT",
+    "CORTEX_LLM_URL", "CORTEX_LLM_KEY", "CORTEX_REASONING_MODEL", "CORTEX_BATCH_JUDGE",
+)
 
 
 @contextlib.contextmanager
@@ -876,6 +879,7 @@ def test_isolation_clears_ambient_env_and_restores_it():
     ambient = {
         ROUTING_ENV: "apply", "CORTEX_LLM_URL": "http://127.0.0.1:9/x", "CORTEX_LLM_KEY": "k",
         "CORTEX_REASONING_MODEL": "m", "CORTEX_BATCH_JUDGE": "on",
+        "CORTEX_UNANCHORED_EXPLICIT": "defer",
     }
     assert [name for name in AMBIENT_ENV if name in os.environ] == []
     os.environ.update(ambient)

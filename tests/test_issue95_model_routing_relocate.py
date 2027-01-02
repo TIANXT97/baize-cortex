@@ -31,7 +31,10 @@ ALPHA = "proj:alpha_hub"
 BETA = "proj:beta_router"
 GENERAL = "proj:general_decisions"
 MODES = ("log", "apply")
-AMBIENT_ENV = (ROUTING_ENV, "CORTEX_LLM_URL", "CORTEX_LLM_KEY", "CORTEX_REASONING_MODEL", "CORTEX_BATCH_JUDGE")
+AMBIENT_ENV = (
+    ROUTING_ENV, "CORTEX_UNANCHORED_EXPLICIT",
+    "CORTEX_LLM_URL", "CORTEX_LLM_KEY", "CORTEX_REASONING_MODEL", "CORTEX_BATCH_JUDGE",
+)
 TABLES = ("living_states", "living_state_history", "scratchpad_log", "graph_nodes", "graph_edges")
 
 

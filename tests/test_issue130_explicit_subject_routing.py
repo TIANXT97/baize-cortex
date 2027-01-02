@@ -22,7 +22,7 @@ NOW = datetime(2026, 12, 20, 12, 0, 0, tzinfo=timezone.utc)
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 ENV_NAMES = (
     "CORTEX_FACT_ROUTING", "CORTEX_BATCH_JUDGE", "CORTEX_LLM_URL", "CORTEX_LLM_KEY",
-    "CORTEX_REASONING_MODEL", "CORTEX_MEMORY_MIGRATION",
+    "CORTEX_REASONING_MODEL", "CORTEX_MEMORY_MIGRATION", "CORTEX_UNANCHORED_EXPLICIT",
 )
 SUBJECT = "FileBox 的附件上传大小已限制为 20 MB。"
 INCIDENTAL = "家用主机验收完成,双网卡已验证。附件存放于 FileBox。"
@@ -106,6 +106,14 @@ def test_name_candidates_never_bypass_missing_failed_or_unknown_system2():
                     report = consolidator.run_consolidation()
                     _assert_pending(conn, living, report, log_id, reason)
                     assert _item(report, log_id)["scores"][0] == [LIBRARY, 7]
+
+
+def test_env_clears_and_restores_unanchored_explicit_policy():
+    policy = "CORTEX_UNANCHORED_EXPLICIT"
+    with mock.patch.dict(os.environ, {policy: "defer"}):
+        with _env():
+            assert os.environ.get(policy) is None
+        assert os.environ[policy] == "defer"
 
 
 def test_explicit_subject_is_model_confirmed_and_is_idempotent():
