@@ -35,7 +35,7 @@ from baize.core.scratchpad import (
     batch_judge_enabled,
 )
 from baize.core.temporal_graph import BiTemporalGraphManager, plan_node_id
-from baize.core.visibility import SCOPE_DM, SCOPE_GROUP
+from baize.core.visibility import source_scope_skip_reason
 from baize.intelligence.batch_judge import BatchJudgeRunner
 from baize.intelligence.phase_detector import llm_client_from_env
 from baize.storage.db import init_db, open_memory_copy
@@ -91,10 +91,7 @@ _CANDIDATE_DECISION_VERIFY_SYSTEM_PROMPT = (
 
 
 def _source_scope_skip_reason(log: Dict[str, Any]) -> Optional[str]:
-    scope = log.get("source_scope")
-    if scope == SCOPE_DM:
-        return None
-    return "source_scope_group" if scope == SCOPE_GROUP else "source_scope_unknown"
+    return source_scope_skip_reason(log.get("source_scope"))
 
 
 def _source_scope_skip_item(log: Dict[str, Any], kind: str, reason: str) -> Dict[str, Any]:
@@ -935,7 +932,8 @@ class DreamConsolidator:
         now = datetime.now(timezone.utc).strftime(_TIME_FORMAT)
         superseded_ids = {
             log.get("supersedes_id") for log in logs
-            if isinstance(log.get("supersedes_id"), int) and not isinstance(log.get("supersedes_id"), bool)
+            if _source_scope_skip_reason(log) is None
+            and isinstance(log.get("supersedes_id"), int) and not isinstance(log.get("supersedes_id"), bool)
         }
 
         def queue_order(log: Dict[str, Any]) -> Tuple[str, int, int]:

@@ -1,7 +1,7 @@
 """活体卡可见性标签与会话范围:只有显式 dm 可召回项目记忆,拿不准一律按群聊。"""
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 SCOPE_DM = "dm"
 SCOPE_GROUP = "group"
@@ -24,6 +24,13 @@ def normalize_scope(scope: Any) -> str:
     if isinstance(scope, str) and scope.strip().lower() == SCOPE_DM:
         return SCOPE_DM
     return SCOPE_GROUP
+
+
+def source_scope_skip_reason(scope: Optional[str]) -> Optional[str]:
+    """只有明确来自 dm 的草稿才可固化或参与取代。"""
+    if scope == SCOPE_DM:
+        return None
+    return "source_scope_group" if scope == SCOPE_GROUP else "source_scope_unknown"
 
 
 def is_group_visible(state: Any) -> bool:

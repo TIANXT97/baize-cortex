@@ -104,7 +104,8 @@ def test_unique_index_blocks_duplicate_idempotency_key():
 
 def _insert(conn, agent, valid="2026-05-01 00:00:00"):
     cur = conn.execute(
-        "INSERT INTO scratchpad_log (session_id, role, raw_text, agent_id, valid_at) VALUES ('s','user','x',?,?)",
+        "INSERT INTO scratchpad_log (session_id, role, raw_text, agent_id, valid_at, source_scope) "
+        "VALUES ('s','user','x',?,?,'dm')",
         (agent, valid),
     )
     conn.commit()
