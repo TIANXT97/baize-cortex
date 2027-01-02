@@ -22,9 +22,9 @@ from typing import Any, Dict, Iterator, List, NamedTuple, Optional, Set, Tuple
 
 from baize.core.fact_conflicts import claims_conflict, claims_from_fact, is_mutable_state
 from baize.core.fact_router import (
-    RESERVED_ENTITIES, ROUTING_APPLY, anchor_key, anchor_map_of, fact_routing_mode, is_exploratory,
+    RESERVED_ENTITIES, ROUTING_APPLY, UNANCHORED_DEFER, anchor_key, anchor_map_of, is_exploratory,
     leading_anchor_name, parse_anchor, parse_route_answer, pick_winner, rank_entities, resolve_anchor,
-    subject_name_evidence,
+    routing_policy, routing_policy_summary, subject_name_evidence,
 )
 from baize.core.living_state import LivingStateManager
 from baize.core.memory_migrator import current_mode, summarize_day
@@ -139,14 +139,19 @@ def _anchor_names(state: Dict[str, Any]) -> List[str]:
     ]
 
 
-def _age_days(created_at: Any) -> Optional[int]:
+def _age(created_at: Any) -> Optional[timedelta]:
     if not isinstance(created_at, str):
         return None
     try:
         created = datetime.strptime(created_at, _TIME_FORMAT).replace(tzinfo=timezone.utc)
     except ValueError:
         return None
-    return max(0, (datetime.now(timezone.utc) - created).days)
+    return max(timedelta(0), datetime.now(timezone.utc) - created)
+
+
+def _age_days(created_at: Any) -> Optional[int]:
+    age = _age(created_at)
+    return age.days if age is not None else None
 
 
 def _fact_order(row: Dict[str, Any]) -> Tuple[str, int]:
@@ -445,8 +450,10 @@ def _unrouted_reason(route: Dict[str, Any], fallback: str) -> str:
 class _RoutingReport:
     """Issue #95:一次整理里每条未固化事实的归卡决定,供人审与夜间报告。"""
 
-    def __init__(self, mode: str, preview_chars: int = 0, dry_run: bool = False):
-        self.mode = mode
+    def __init__(self, preview_chars: int = 0, dry_run: bool = False):
+        self.policy = routing_policy()
+        self.mode = self.policy["fact_routing"]["effective"]
+        self._pending_ages: Dict[int, float] = {}
         self.dry_run = dry_run
         self.preview_chars = max(0, min(int(preview_chars or 0), _PREVIEW_MAX))
         self.items: List[Dict[str, Any]] = []
@@ -465,7 +472,8 @@ class _RoutingReport:
         name_result: Optional[str] = None, model_answer: Optional[str] = None,
         model_attempted: bool = False, next_retry_at: Optional[str] = None,
     ) -> None:
-        age = _age_days(log.get("created_at"))
+        elapsed = _age(log.get("created_at"))
+        age = elapsed.days if elapsed is not None else None
         item: Dict[str, Any] = {
             "id": log["id"], "kind": kind, "decision": decision, "target": target, "via": via,
             "scores": [[entity_id, score] for entity_id, score in (ranked or [])[:2]],
@@ -483,8 +491,10 @@ class _RoutingReport:
             item["name_result"] = name_result
         if model_answer is not None:
             item["model_answer"] = model_answer
-        if decision == "pending" and age is not None and age > _STALE_DAYS:
-            item["stale"] = True
+        if decision == "pending" and elapsed is not None:
+            self._pending_ages[log["id"]] = round(elapsed / timedelta(days=1), 1)
+            if elapsed.days > _STALE_DAYS:
+                item["stale"] = True
         if self.preview_chars:
             item["preview"] = log["raw_text"][:self.preview_chars]
         self.items.append(item)
@@ -494,11 +504,14 @@ class _RoutingReport:
             if item["target"] == entity_id and item["decision"] in ("written", "would_write"):
                 item["decision"], item["reason"] = "deferred", reason
 
-    def as_dict(self) -> Dict[str, Any]:
+    def as_dict(self, retries: Optional[Dict[int, _RouteRetry]] = None) -> Dict[str, Any]:
+        retries = retries or {}
+        by_reason: Dict[str, Dict[str, Any]] = {}
         summary: Dict[str, Any] = {
+            "policy": self.policy,
             "anchor": 0, "verdict": 0, "name": 0, "model": 0, "written": 0, "would_write": 0, "would_route": 0,
             "deferred": 0, "pending": 0, "stale": 0, "exploratory": 0, "superseded": 0,
-            "model_calls": self.budget.calls, "model_call_limit": self.budget.limit, "pending_reasons": {},
+            "model_calls": self.budget.calls, "model_call_limit": self.budget.limit,
         }
         for item in self.items:
             if item["via"] in ("anchor", "verdict", "name", "model"):
@@ -506,8 +519,18 @@ class _RoutingReport:
             summary[item["decision"]] += 1
             summary["stale"] += 1 if item.get("stale") else 0
             if item["decision"] == "pending":
-                reasons = summary["pending_reasons"]
-                reasons[item["reason"]] = reasons.get(item["reason"], 0) + 1
+                stats = by_reason.setdefault(item["reason"], {
+                    "count": 0, "oldest_age_days": None, "repeated": 0, "first_attempt": 0, "resolved": None,
+                })
+                stats["count"] += 1
+                age = self._pending_ages.get(item["id"])
+                if age is not None and (stats["oldest_age_days"] is None or age > stats["oldest_age_days"]):
+                    stats["oldest_age_days"] = age
+                # 复查后保留的本轮写入优先，预演及未调用模型的行沿用快照。
+                retry = self.retry_updates.get(item["id"]) or retries.get(item["id"])
+                stats["repeated" if retry and retry.attempts >= 2 else "first_attempt"] += 1
+        summary["pending_reasons"] = {reason: stats["count"] for reason, stats in by_reason.items()}
+        summary["pending_backlog"] = {"total": summary["pending"], "by_reason": by_reason}
         if summary["pending"] > _BACKLOG_WARNING:
             summary["backlog_warning"] = True
         return {
@@ -583,7 +606,7 @@ class DreamConsolidator:
             return {
                 "status": "busy", "archived_logs": 0, "updated_states": [], "archive_file": None,
                 "skipped_explicit": [], "batch_judge": {"status": "busy"}, "candidates": _empty_candidates(),
-                "routing": _RoutingReport(fact_routing_mode()).as_dict(),
+                "routing": _RoutingReport().as_dict(),
                 "message": "整理正在进行,本次请求未执行",
             }
         try:
@@ -596,7 +619,7 @@ class DreamConsolidator:
     ) -> Dict[str, Any]:
         guard = lock if lock is not None else nullcontext()
         # Issue #78:dry_run 真跑分析与回写,读出结果后整体回滚;不跑批量判研(会写库)、不写冷归档
-        routing = _RoutingReport(fact_routing_mode(), preview_chars, dry_run)
+        routing = _RoutingReport(preview_chars, dry_run)
         judge_report = {"status": "skipped_dry_run"} if dry_run else self._batch_judge_step(lock)
         with guard:
             snap = self._take_snapshot(target_date)
@@ -639,7 +662,7 @@ class DreamConsolidator:
                 report = self._commit(snap, plans, candidates, skipped, judge_report, target_date, dry_run, routing)
         for change in report.get("skipped_changed", []):
             routing.defer(change["entity_id"], change["reason"])
-        report["routing"] = routing.as_dict()
+        report["routing"] = routing.as_dict(snap.retries)
         report["source_scope_skipped"] = skipped_source_scope
         report["resident_budget"] = self._resident_budget_step(dry_run, lock)
         report["memory_migration"] = self._migration_summary(lock)
@@ -669,7 +692,7 @@ class DreamConsolidator:
             for row in self.conn.execute("SELECT entity_id, version, updated_at, current_decision FROM living_states")
         }
         snap = _Snapshot(phase_logs, states, fingerprints)
-        snap.retries = _load_retries(self.conn, [log["id"] for log in phase_logs if log["phase_hint"] == EXPLICIT_HINT])
+        snap.retries = _load_retries(self.conn, [log["id"] for log in phase_logs])
         return snap
 
     def _commit(
@@ -765,7 +788,7 @@ class DreamConsolidator:
                 changed[log_id] = "source_rows_changed"
             elif log["phase_hint"] == EXPLICIT_HINT and catalog_changed:
                 changed[log_id] = "catalog_changed"
-            elif latest.get(log_id) != snap.retries.get(log_id):
+            elif log["phase_hint"] == EXPLICIT_HINT and latest.get(log_id) != snap.retries.get(log_id):
                 changed[log_id] = "routing_changed"
         for item in routing.items:
             log_id = item["id"]
@@ -935,7 +958,7 @@ class DreamConsolidator:
         index = dict(snap.index)
         index.update({entity_id: entity_id for entity_id in by_entity})
         anchor_map = snap.anchor_map_with(plans)
-        require_anchor = os.environ.get("CORTEX_UNANCHORED_EXPLICIT") == "defer"
+        require_anchor = routing.policy["unanchored_explicit"]["effective"] == UNANCHORED_DEFER
         now = datetime.now(timezone.utc).strftime(_TIME_FORMAT)
         superseded_ids = {
             log.get("supersedes_id") for log in logs
@@ -1776,7 +1799,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         llm = None if args.no_llm else llm_client_from_env()
         print(
             f"db={os.path.abspath(args.db)} mode={'dry-run' if args.dry_run else 'execute'} "
-            f"routing={fact_routing_mode()} llm={'disabled' if args.no_llm else ('env' if llm else 'none')}",
+            f"{routing_policy_summary()} llm={'disabled' if args.no_llm else ('env' if llm else 'none')}",
             file=sys.stderr,
         )
         consolidator = DreamConsolidator(conn, archive_dir=args.archive_dir, llm_client=llm)
