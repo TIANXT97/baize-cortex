@@ -23,6 +23,13 @@
 - 收紧 `DECISION_TEXT_MATCH`：通用词表补动作词与技术缩写；`_fact_evidence` 只靠两个不重叠 2-gram 时要求在同一条 fact 中连成 4 字短语。抽检 3 条泛词误配（额度开工→baize_cortex、软路由→hermes、路由组→mihomo）全部消除。
 - 新增 `tests/test_issue156_recall_precision.py` 20 例；宿主全量 664 过 / 4 跳 / 2 已知幽灵（644 + 20）。
 
+### 文档 + 评审建议：有效策略回显、pending 积压按原因统计、召回文档修订（PR #161）
+- 新增 `baize/core/fact_router.py::routing_policy()`：回显 `CORTEX_FACT_ROUTING` 与 `CORTEX_UNANCHORED_EXPLICIT` 的**有效值**与**被忽略的非空原值**（例：`DEFER` / 带空格 → 提示 ignored，行为不变）。暴露在整理报告 `routing.summary.policy`、CLI 启动行、`/health` 的 `routing_policy` 与启动日志。
+- `routing.summary.pending_backlog`：按 reason 统计 `count` / `oldest_age_days` / `repeated`（attempts≥2）/ `first_attempt`；`resolved` 暂无可靠来源记 `null`。原 `pending_reasons` 与 `backlog_warning`（>20）不变。
+- `tests/test_explicit_addition_recall.py` 补回归：同一待分拣草稿，带项目别名查询走 `LIVING_STATE_DIRECT` 时不带 `provisional_facts`，不带别名时才经 `SCRATCHPAD_EXPLICIT_FALLBACK` 出现。
+- 文档：README / ARCHITECTURE 把「草稿留在热表仍以未固化事实被召回」写清为**有条件的兜底**；测试说明改用 pytest 全量命令并更新测试文件计数（60/64 → 70）。
+- 新增 `tests/test_review_policy_visibility.py` 18 例；宿主全量 682 过 / 4 跳 / 2 已知幽灵。
+
 ## 2027-01-01
 
 ### 新增：无锚点显式事实暂缓闸门（CORTEX_UNANCHORED_EXPLICIT）

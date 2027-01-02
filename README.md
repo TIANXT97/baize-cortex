@@ -106,7 +106,7 @@
 
 #### 无锚点显式笔记可暂缓归卡（CORTEX_UNANCHORED_EXPLICIT=defer）
 
-把 `CORTEX_UNANCHORED_EXPLICIT` 设为 `defer` 后，夜间整理遇到没有合法开头锚点的私聊显式笔记，不再进入名字匹配或模型选卡：缺锚记 `anchor_missing`，使用保留锚 `proj:general_decisions` 记 `anchor_reserved`，两者都直接暂缓。暂缓项不调模型（不消耗选卡预算）、不记调度进度，不写卡、不归档、不清退，草稿留在热表仍以未固化事实被召回；`log`、`apply` 与 `dry_run` 同样只报告。合法开头锚点直达、`anchor_unknown` / `anchor_ambiguous`、来源隔离、已过期 / 被取代与探索句的原有判断均不变，candidate 核实路径也不受此开关影响。未设置或取值不等于 `defer` 时保留原有行为。
+把 `CORTEX_UNANCHORED_EXPLICIT` 设为 `defer` 后，夜间整理遇到没有合法开头锚点的私聊显式笔记，不再进入名字匹配或模型选卡：缺锚记 `anchor_missing`，使用保留锚 `proj:general_decisions` 记 `anchor_reserved`，两者都直接暂缓。暂缓项不调模型（不消耗选卡预算）、不记调度进度，不写卡、不归档、不清退，草稿留在热表仍以未固化事实被召回——但这是**有条件的兜底**：只有更高层没有命中（`LIVING_STATE_DIRECT` / `DECISION_TEXT_MATCH` 等）时，草稿才会经 `SCRATCHPAD_EXPLICIT_FALLBACK` 出现在结果里；带项目名或别名的查询会直接命中卡片，草稿不出现；`log`、`apply` 与 `dry_run` 同样只报告。合法开头锚点直达、`anchor_unknown` / `anchor_ambiguous`、来源隔离、已过期 / 被取代与探索句的原有判断均不变，candidate 核实路径也不受此开关影响。未设置或取值不等于 `defer` 时保留原有行为。
 
 ---
 
@@ -391,13 +391,13 @@ curl -s http://127.0.0.1:8768/health
 
 ### 运行测试
 
-在仓库根目录、已激活 venv 的环境里：
+在仓库根目录、已激活 venv 的环境里，用 pytest 全量跑：
 
 ```bash
-for f in tests/test_*.py; do PYTHONPATH=. python "$f" || echo "FAILED: $f"; done
+PYTHONPATH=. python -m pytest tests -q
 ```
 
-每个测试文件也可以单独运行，例如 `PYTHONPATH=. python tests/test_phase1_mvp.py`。仓库目前有 60 个测试文件，修改代码后请全部跑一遍。
+单独跑一个文件：`PYTHONPATH=. python -m pytest tests/test_phase1_mvp.py -q`。仓库目前有 70 个测试文件（`git ls-files 'tests/test_*.py' | wc -l`），修改代码后请全量跑一遍。旧写法 `for f in tests/test_*.py; do PYTHONPATH=. python "$f"; done` 不再是首选：不是每个文件都有 `__main__` 入口，逐文件 count 也不能保证真跑到用例。
 
 ---
 
