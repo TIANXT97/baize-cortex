@@ -129,8 +129,14 @@ def test_supersedes_id_expires_old_record_and_adds_edge():
     with tempfile.TemporaryDirectory() as d:
         app, _ = _setup(d)
         with TestClient(app) as tc:
-            base = {"session_id": "s", "category": "fact", "reason": "r"}
+            base = {"session_id": "s", "category": "fact", "reason": "r", "scope": "dm"}
             old = tc.post("/v1/cortex/add", json={**base, "content": "旧版本"}).json()["id"]
+            for scope in ("group", None):
+                rejected = tc.post("/v1/cortex/add", json={
+                    **base, "scope": scope, "content": "新版本", "supersedes_id": old,
+                })
+                assert rejected.status_code == 422 and "source_scope" in rejected.json()["detail"]
+                assert _rows(app) == 1
             new = tc.post("/v1/cortex/add", json={**base, "content": "新版本", "supersedes_id": old}).json()["id"]
             conn = app.state.conn
             assert conn.execute("SELECT supersedes_id FROM scratchpad_log WHERE id = ?", (new,)).fetchone()[0] == old
