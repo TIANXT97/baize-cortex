@@ -17,7 +17,9 @@ from pydantic import BaseModel, StrictInt
 
 from baize.core.consolidator import DreamConsolidator, RelocateError, _anchor_names, _FactConflictGuard, _merge_facts
 from baize.core.card_directory import build_directory
-from baize.core.fact_router import anchor_map_of, leading_anchor_name, resolve_anchor
+from baize.core.fact_router import (
+    anchor_map_of, leading_anchor_name, resolve_anchor, routing_policy, routing_policy_summary,
+)
 from baize.client.plugin import MIRROR_ORIGIN, WRITE_FAILED_ORIGIN
 from baize.core.living_state import LivingStateManager
 from baize.core.memory_migrator import FILES as MEMORY_FILES
@@ -268,6 +270,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
             None if db_path == ":memory:" else MemoryMigrator(db_path, app.state.consolidator.llm_client)
         )
         try:
+            logging.getLogger("uvicorn.error").info("Cortex %s", routing_policy_summary())
             yield
         finally:
             conn.close()
@@ -285,6 +288,7 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
         return {
             "status": "ok",
             "recall_policy": "explicit-dm-only-v1",
+            "routing_policy": routing_policy(),
             "version": VERSION,
             "day_judge": day_judge_mode(),
             "modules": {

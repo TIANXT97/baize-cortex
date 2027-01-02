@@ -1,6 +1,7 @@
 """Issue #25:explicit_addition 在慢波固化前后的召回可见性,末级兜底纯只读"""
 import os
 import tempfile
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
@@ -75,6 +76,32 @@ def test_living_card_hit_never_triggers_fallback():
             out = _recall(tc, "阿尔法项目")
             assert out["strategy"] == "LIVING_STATE_DIRECT", out
             assert "provisional" not in out
+
+
+def test_project_alias_takes_precedence_over_pending_correction():
+    with patch.dict(os.environ, CORTEX_FACT_ROUTING="apply", CORTEX_UNANCHORED_EXPLICIT="defer"):
+        with tempfile.TemporaryDirectory() as d, TestClient(_app(d)) as tc:
+            card = tc.post("/v1/living-state/decision", json={
+                "entity_id": "proj:library", "display_name": "资料存储", "new_decision": "保持现状",
+                "metadata": {"aliases": ["FileBox"]},
+            })
+            assert card.status_code == 200
+            correction = "缩略图更正为北斗七号"
+            lid = _add_http(tc, f"FileBox 的{correction}。")
+            report = tc.post("/v1/sleep/consolidate", json={}).json()
+            assert report["routing"]["summary"]["pending_reasons"] == {"anchor_missing": 1}
+
+            direct = _recall(tc, f"FileBox 的{correction}")
+            assert direct["strategy"] == "LIVING_STATE_DIRECT"
+            assert direct["state"]["entity_id"] == "proj:library"
+            assert not direct.get("provisional_facts")
+            assert lid not in direct.get("source_log_ids", [])
+            assert all(entry.get("source_log_id") != lid for entry in direct["living_states"])
+
+            fallback = _recall(tc, correction)
+            assert fallback["strategy"] == FALLBACK
+            assert fallback["source_log_ids"] == [lid]
+            assert [fact["id"] for fact in fallback["facts"]] == [lid]
 
 
 def test_fallback_is_strictly_read_only():
@@ -160,6 +187,7 @@ if __name__ == "__main__":
     test_after_consolidation_the_living_card_answers_instead_of_fallback()
     test_unrouted_fact_stays_recallable_through_fallback_after_consolidation()
     test_living_card_hit_never_triggers_fallback()
+    test_project_alias_takes_precedence_over_pending_correction()
     test_fallback_is_strictly_read_only()
     test_reproduces_field_queries_and_removes_no_match()
     test_like_wildcards_are_escaped()

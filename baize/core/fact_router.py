@@ -4,13 +4,15 @@ import os
 import re
 import unicodedata
 from functools import lru_cache
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, TypedDict
 
 RESERVED_ENTITIES = frozenset({"proj:general_decisions"})
 
 ROUTING_ENV = "CORTEX_FACT_ROUTING"
 ROUTING_APPLY = "apply"
 ROUTING_LOG = "log"
+UNANCHORED_ENV = "CORTEX_UNANCHORED_EXPLICIT"
+UNANCHORED_DEFER = "defer"
 
 NAME_MIN_CHARS = 4
 NAME_REPEAT_CAP = 3
@@ -139,8 +141,38 @@ def is_exploratory(text: str) -> bool:
     )
 
 
+class _PolicySetting(TypedDict):
+    effective: str
+    env: Optional[str]
+    ignored: Optional[str]
+
+
+def _setting(name: str, enabled: str, default: str) -> _PolicySetting:
+    raw = os.environ.get(name)
+    effective = enabled if raw == enabled else default
+    return {"effective": effective, "env": raw, "ignored": raw if raw and raw != effective else None}
+
+
+def routing_policy() -> Dict[str, _PolicySetting]:
+    """只读本次路由的两个开关，保留原值，严格按字面匹配。"""
+    return {
+        "fact_routing": _setting(ROUTING_ENV, ROUTING_APPLY, ROUTING_LOG),
+        "unanchored_explicit": _setting(UNANCHORED_ENV, UNANCHORED_DEFER, "off"),
+    }
+
+
 def fact_routing_mode() -> str:
-    return ROUTING_APPLY if os.environ.get(ROUTING_ENV) == ROUTING_APPLY else ROUTING_LOG
+    return routing_policy()["fact_routing"]["effective"]
+
+
+def routing_policy_summary() -> str:
+    policy = routing_policy()
+    fact, unanchored = policy["fact_routing"], policy["unanchored_explicit"]
+    parts = [f"routing={fact['effective']}", f"unanchored={unanchored['effective']}"]
+    for name, setting in ((ROUTING_ENV, fact), (UNANCHORED_ENV, unanchored)):
+        if setting["ignored"] is not None:
+            parts.append(f"ignored {name}={setting['ignored']!r}")
+    return " ".join(parts)
 
 
 def _fold(text: str) -> str:
