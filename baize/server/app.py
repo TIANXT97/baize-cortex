@@ -397,41 +397,52 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
             stored = raw_content
 
         conn = app.state.conn
+
+        def find_existing():
+            if body.supersedes_id is None:
+                return app.state.scratchpad.find_by_idempotency_key(key)
+            return conn.execute(
+                "SELECT id, agent_id, supersedes_id, source_scope FROM scratchpad_log WHERE idempotency_key = ? "
+                "UNION ALL SELECT log_id, agent_id, supersedes_id, source_scope FROM archived_fact_sources "
+                "WHERE idempotency_key = ? AND supersedes_id IS NOT NULL LIMIT 1",
+                (key, key),
+            ).fetchone()
+
+        def replay(existing):
+            result = deduplicated(existing, agent_id)
+            # 幂等键只含会话和正文，不能让更换目标或来源的请求冒充重试。
+            if body.supersedes_id is not None:
+                if body.scope != SCOPE_DM or existing[3] != SCOPE_DM:
+                    raise HTTPException(status_code=422, detail="更正记录的 source_scope 必须为 dm")
+                if existing[2] != body.supersedes_id:
+                    raise HTTPException(status_code=422, detail="幂等键对应的 supersedes_id 不一致")
+            route_status, route_target = _explicit_anchor_route(
+                app.state.living, {"id": existing[0], "text": stored}, body.scope,
+            )
+            return {
+                **result, "idempotency_key": key, "routed_to": route_target,
+                "queued": route_target is None, "route_status": route_status,
+            }
+
         with lock:
             if failed_write and body.moved_from == USER_FILE:
                 anchor, _ = user_profile_anchor(conn)
                 stored = f"{anchor} {raw_content}" if anchor else raw_content
-            existing = app.state.scratchpad.find_by_idempotency_key(key)
+            existing = find_existing()
             if existing:
-                route_status, route_target = _explicit_anchor_route(
-                    app.state.living, {"id": existing[0], "text": stored}, body.scope,
-                )
+                result = replay(existing)
                 touch_after_add(body.origin)
-                return {
-                    **deduplicated(existing, agent_id),
-                    "idempotency_key": key,
-                    "routed_to": route_target,
-                    "queued": route_target is None,
-                    "route_status": route_status,
-                }
+                return result
             if failed_write:
                 same = conn.execute(
-                    "SELECT id, agent_id FROM scratchpad_log WHERE phase_hint = 'explicit_addition' "
+                    "SELECT id, agent_id, supersedes_id, source_scope FROM scratchpad_log WHERE phase_hint = 'explicit_addition' "
                     "AND expired_at IS NULL AND reason = ? AND raw_text IN (?, ?) ORDER BY id LIMIT 1",
                     (reason, raw_content, stored),
                 ).fetchone()
                 if same:
-                    route_status, route_target = _explicit_anchor_route(
-                        app.state.living, {"id": same[0], "text": stored}, body.scope,
-                    )
+                    result = replay(same)
                     touch_after_add(body.origin)
-                    return {
-                        **deduplicated(same, agent_id),
-                        "idempotency_key": key,
-                        "routed_to": route_target,
-                        "queued": route_target is None,
-                        "route_status": route_status,
-                    }
+                    return result
             try:
                 new_id = app.state.scratchpad.add_explicit(
                     body.session_id, stored, body.category, reason, key, agent_id,
@@ -441,6 +452,11 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 if body.supersedes_id is not None:
                     fact["supersedes_id"] = body.supersedes_id
                 route_status, route_target = _explicit_anchor_route(app.state.living, fact, body.scope)
+                if body.supersedes_id is not None:
+                    supersede(
+                        conn, "scratchpad_log", new_id, body.supersedes_id,
+                        commit=False, target_entity_id=route_target,
+                    )
                 if route_target is not None:
                     current = app.state.living.get_state(route_target)
                     fact["created_at"] = conn.execute(
@@ -457,7 +473,6 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                         source_log_ids=[new_id],
                     )
                 if body.supersedes_id is not None:
-                    supersede(conn, "scratchpad_log", new_id, body.supersedes_id, commit=False)
                     old_node, new_node = f"mem:{body.supersedes_id}", f"mem:{new_id}"
                     app.state.graph.upsert_node(old_node, old_node, "concept", commit=False)
                     app.state.graph.upsert_node(new_node, new_node, "concept", commit=False)
@@ -470,18 +485,9 @@ def create_app(db_path: str = "baize.db", archive_dir: str = "cold_archive") -> 
                 raise HTTPException(status_code=422, detail=str(exc))
             except sqlite3.IntegrityError:
                 conn.rollback()
-                existing = app.state.scratchpad.find_by_idempotency_key(key)
+                existing = find_existing()
                 if existing:
-                    route_status, route_target = _explicit_anchor_route(
-                        app.state.living, {"id": existing[0], "text": stored}, body.scope,
-                    )
-                    return {
-                        **deduplicated(existing, agent_id),
-                        "idempotency_key": key,
-                        "routed_to": route_target,
-                        "queued": route_target is None,
-                        "route_status": route_status,
-                    }
+                    return replay(existing)
                 raise
             except Exception:
                 conn.rollback()
